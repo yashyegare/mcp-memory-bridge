@@ -9,7 +9,8 @@ the protocol over stdio and HTTP.
 
 Current features include
 
-- Shared facts with source attribution, last-write-wins, and atomic CAS.
+- Shared facts with source attribution, last-write-wins, and atomic
+  compare-and-swap by value or by version.
 - Versioned audit events and replay checks for facts and embeddings.
 - HMAC authenticated checkpoints, online full backups, and incremental restore.
 - HTTP client identities, token hashes, live revocation, and read/write scopes.
@@ -56,7 +57,7 @@ transport for remote use.
 
 ## Verification and recorded experiments
 
-The current version passed 63 tests locally and in the Python 3.11–3.13 CI
+The current version passed 73 tests locally and in the Python 3.11–3.13 CI
 matrix. A local recovery drill on November 10, 2026 exercised two clients,
 a rejected CAS, signed full and incremental backups, restore, replay, and
 rejection of tampered data, corrupt archives, and an incorrect checkpoint key.
@@ -246,7 +247,9 @@ Implemented by hand against `test_server.py`:
 Tools: `memory_set` (with optional CAS) · `memory_get` · `memory_list` ·
 `memory_delete` · `memory_search` · `memory_history`. `memory_list` pages in
 key order (`limit`, then `after=<last key>`); `memory_history` returns the
-latest `limit` events. SQLite in WAL mode;
+latest `limit` events. `memory_get` reports each fact's version; pass it
+back as `expected_version` to `memory_set` or `memory_delete` for a safe
+read-modify-write. SQLite in WAL mode;
 every mutation is attributed (`source_client`) and appended to an `events`
 audit table.
 
@@ -436,7 +439,7 @@ recovery commands, and durability limits are in [Recovery](docs/RECOVERY.md).
 
 ## Tests and benchmarks
 
-The suite includes 63 tests covering real subprocess and HTTP MCP
+The suite includes 73 tests covering real subprocess and HTTP MCP
 traffic, legacy migration, replay tampering, signed checkpoints, incremental
 recovery, credential reload, scopes, and forced process termination. The
 hung-server regression test confirms that a silent server produces a bounded
@@ -477,8 +480,17 @@ HTTP transport, and telemetry modules.
 - **Last-write-wins, audit trail as the safety net.** Writes are attributed
   and every mutation lands in `events`, so an overwrite is always detectable
   and attributable after the fact. Callers who want rejection opt in per
-  call: compare-and-swap (`expected_value=...`) or create-only
-  (`require_absent=True`), each a single atomic SQL statement.
+  call: compare-and-swap by value (`expected_value=...`) or create-only
+  (`require_absent=True`), each a single atomic SQL statement, or by
+  version (`expected_version=...`).
+- **Versions come from the audit log.** A fact's version is the id of its
+  latest `set` event. Event ids are never reused and are kept by backup,
+  incremental restore, and replay, so versions need no extra column or
+  migration, and a value that changes A→B→A still gets a new version,
+  which value CAS cannot detect. The version check and the write run in one
+  `BEGIN IMMEDIATE` transaction, holding SQLite's write lock, so another
+  process cannot commit between them. `memory_get` reads value and version
+  in one statement, so they always describe the same write.
 - **What WAL does and does not buy here.** The concurrency that matters is
   *across* processes, and there WAL genuinely lets a reader proceed during
   another process's write transaction. Two honest caveats: (1) *within* one
@@ -500,8 +512,8 @@ HTTP transport, and telemetry modules.
 - **Known trade-offs.** stdio keeps one server per client (the HTTP
   transport removes that limit when needed); values are plain TEXT;
   `memory_list` uses a prefix `LIKE` query, and write transactions serialize
-  across processes. CAS compares values, not versions, so an A→B→A change
-  between a caller's read and its CAS write is not detected.
+  across processes. Value CAS (`expected_value`) cannot see an A→B→A
+  change; use `expected_version` when that matters.
 
 ## Debugging
 
