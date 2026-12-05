@@ -34,6 +34,11 @@
 - A fact with no surviving `set` event reports the baseline's ID as its
   version instead of 0, so versions never repeat across compactions.
 - Every write starts with `BEGIN IMMEDIATE`.
+- Keys may no longer contain `::`, which now separates a namespace from its
+  key. Existing facts with such keys are untouched but are only reachable
+  through the namespace their prefix names.
+- Credential scopes may now be listed in any order and may include
+  `replicate`; `read` is still required.
 
 ## 0.1.0
 
