@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-memory-bridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared SQLite-backed memory for MCP clients, with an audit trail, recovery tools, and optional semantic search."
 readme = "README.md"
 license = "MIT"

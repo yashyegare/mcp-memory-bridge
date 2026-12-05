@@ -125,7 +125,35 @@ statement that bypasses it rather than raising the timeout. More broadly:
 measure on the baseline before blaming the newest change, and turn a flaky
 failure into a deterministic reproduction before trusting a fix.
 
-## 5. Honorable mention: the import-order env footgun
+## 5. The JSON argument that became a dict (and `"null"` that became None)
+
+**Symptom.** The first run of the randomized model test
+(`tests/test_properties.py`) failed at step 15 of seed 1: a compare-and-swap
+with `expected_value='[1, 2]'` was rejected with a pydantic error, "Input
+should be a valid string", although the client had sent a string.
+
+**Diagnosis.** The MCP SDK pre-parses tool arguments: if a string argument's
+parameter annotation is anything other than exactly `str`, it tries
+`json.loads` and, when the result is a dict, a list, or None (numbers,
+booleans, and strings are left alone), passes that on instead: a workaround
+for hosts that send JSON inside strings. The optional parameters were
+annotated `str | None`, so they qualified. Reading
+the SDK's `pre_parse_json` showed the worse cases the test had not hit yet:
+`expected_value="null"` arrived as `None`, which means "no condition", so a
+guarded write became an unconditional overwrite; and `namespace="null"`
+silently wrote to the default namespace.
+
+**Fix** (`OptionalText` in `server.py`). Annotate optional free-text
+parameters as exactly `str`, still defaulting to `None`; the SDK leaves those
+untouched. A regression test covers each case and fails without the fix.
+
+**Generalizes to.** Framework conveniences that coerce inputs are part of
+your API's semantics; read what they do to the edge cases (`"null"`,
+`"[]"`, `"{}"`). And randomized tests against a reference model find the
+bugs nobody thought to write an example for: this one sat behind a
+perfectly ordinary type annotation.
+
+## 6. Honorable mention: the import-order env footgun
 
 `HF_HUB_OFFLINE=1` was set at runtime to stop Hugging Face Hub's freshness
 checks from hanging tool calls on a flaky network — but the setting happened

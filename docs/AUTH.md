@@ -14,6 +14,8 @@ Select exactly one credential source at startup.
 ```sh
 mcp-memory-admin token --scope read-write
 mcp-memory-admin token --scope read
+mcp-memory-admin token --scope read-write --namespace team-a   # confined to one namespace
+mcp-memory-admin token --scope replicate                        # for a replication follower
 ```
 
 Each invocation prints a random bearer token and its credential object. Give the
@@ -29,6 +31,15 @@ that client's ID.
   "reader-agent": {
     "token_sha256": "<another generated SHA-256 digest>",
     "scopes": ["read"]
+  },
+  "team-a-agent": {
+    "token_sha256": "<another generated SHA-256 digest>",
+    "scopes": ["read", "write"],
+    "namespace": "team-a"
+  },
+  "follower-1": {
+    "token_sha256": "<another generated SHA-256 digest>",
+    "scopes": ["read", "replicate"]
   }
 }
 ```
@@ -38,8 +49,8 @@ Each digest must be unique. Keep the configuration outside the repository and
 restrict writes to the operator. For systemd, place it in `/opt/mcp-memory`
 and set its path in `/opt/mcp-memory/env`. The service account needs read access.
 
-The server reads a complete configuration on each HTTP request. Publish changes
-by replacing the file atomically. Removing a client revokes its next request,
+The server checks the configuration on each HTTP request and re-reads it
+whenever the file changes. Publish changes by replacing the file atomically. Removing a client revokes its next request,
 including requests on an existing MCP session. Token rotation and scope changes
 also apply without a restart. A malformed or unreadable configuration produces
 503 until repaired. An empty object revokes every per-client credential.
@@ -50,9 +61,19 @@ identity to fact sources and audit records, overriding `client_id` arguments.
 The SDK binds sessions to that identity. A client cannot reuse another identity's
 session ID. Scope changes are checked using the current request's credential.
 
-The read scope permits get, list, history, and semantic search. Read/write
-credentials additionally permit set, delete, and the optional lock demo.
-Read operations can still append audit events. All clients share one namespace.
+Every credential needs `read`, which permits get, list, query, history,
+semantic search, and reading fact resources. `write` additionally permits set,
+delete, and the optional lock demo. `replicate` permits the replication
+endpoints (`/replication/snapshot`, `/replication/events`), which stream the
+whole event log; see [Replication](REPLICATION.md). Read operations can still
+append audit events.
+
+A credential with `"namespace"` is confined to that namespace: its tools act
+there without passing `namespace`, a request for any other namespace is
+refused, and it cannot read or subscribe to another namespace's resources.
+Because the replication stream holds every namespace, a namespace-bound
+credential cannot have `replicate`. Credentials without a namespace may pass
+any `namespace` argument.
 
 Keep remote traffic behind HTTPS and bind the HTTP listener to loopback behind
 the TLS proxy. Failed authentication attempts increment a metric and emit a
