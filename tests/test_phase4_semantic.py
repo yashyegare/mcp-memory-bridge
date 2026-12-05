@@ -116,3 +116,16 @@ def test_semantic_search_full_lifecycle(make_client, tmp_path):
     client.call_tool("memory_delete", {"key": "pet/name"})
     after = _text(client.call_tool("memory_search", {"query": "tabby cat", "top_k": 5}))
     assert "pet/name" not in after
+
+
+@pytest.mark.skipif(not ST_AVAILABLE, reason="sentence-transformers not installed")
+def test_semantic_search_stays_inside_its_namespace(make_client, tmp_path):
+    client = _memory_client(make_client, tmp_path, {"MCP_EMBEDDINGS": "1"})
+    client.call_tool("memory_set", {"key": "pref/theme", "value": "dark mode", "namespace": "alice"})
+    client.call_tool("memory_set", {"key": "pref/theme", "value": "light mode", "namespace": "bob"})
+    client.call_tool("memory_set", {"key": "pref/theme", "value": "solarized", "namespace": "carol"})
+
+    alice = _text(client.call_tool("memory_search", {"query": "theme", "top_k": 5, "namespace": "alice"}))
+    assert alice.splitlines()[0].startswith("pref/theme = dark mode")
+    assert len(alice.splitlines()) == 1  # nothing from other namespaces
+    assert "no searchable facts" in _text(client.call_tool("memory_search", {"query": "theme"}))

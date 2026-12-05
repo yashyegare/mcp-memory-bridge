@@ -20,6 +20,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse
 
 LOGGER = logging.getLogger("memory.auth")
+NAMESPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")  # same rule as server.NAMESPACE_RE
 
 
 def _unique_object(pairs):
@@ -80,10 +81,11 @@ class Credentials:
                 if not re.fullmatch(r"[A-Za-z0-9._~+/=-]{32,}", entry):
                     raise ValueError("legacy tokens need at least 32 bearer-token characters")
                 digest, scopes = hashlib.sha256(entry.encode("ascii")).hexdigest(), ["read", "write"]
-            elif isinstance(entry, dict) and set(entry) == {"token_sha256", "scopes"}:
+            elif isinstance(entry, dict) and set(entry) in ({"token_sha256", "scopes"},
+                                                            {"token_sha256", "scopes", "namespace"}):
                 digest, scopes = entry["token_sha256"], entry["scopes"]
             else:
-                raise ValueError("expected token_sha256 and scopes")
+                raise ValueError("expected token_sha256 and scopes (and optionally namespace)")
             if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise ValueError("token_sha256 must be a lowercase SHA-256 digest")
             if not isinstance(scopes, list) or scopes not in (["read"], ["read", "write"], ["write", "read"]):
@@ -91,6 +93,13 @@ class Credentials:
             if digest in seen:
                 raise ValueError("each client must have a unique token hash")
             seen.add(digest)
+            namespace = entry.get("namespace") if isinstance(entry, dict) else None
+            if namespace is not None:
+                # Confinement travels with the identity as a scope string, so
+                # the tools can enforce it without another lookup.
+                if not isinstance(namespace, str) or not NAMESPACE_RE.fullmatch(namespace):
+                    raise ValueError("namespace must be 1-64 letters, digits, '.', '_' or '-'")
+                scopes = [*scopes, f"namespace:{namespace}"]
             credentials.append((digest, client_id, scopes))
         return credentials
 
