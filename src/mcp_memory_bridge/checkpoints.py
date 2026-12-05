@@ -64,9 +64,22 @@ def read(path: Path, key: bytes) -> dict:
 
 def check(db: sqlite3.Connection, expected: dict, prefix: bool = False) -> None:
     if prefix:
+        if audit.identity(db) != expected["store"]:
+            raise ValueError("checkpoint prefix mismatch")
         row = db.execute("SELECT event_hash FROM events WHERE id=?", (expected["last_id"],)).fetchone()
+        if row is None:
+            # The events up to this checkpoint may have been compacted away.
+            # It is still a prefix if it is exactly the head the compaction
+            # continued from; anything older can no longer be proven.
+            baseline = db.execute("SELECT value FROM events WHERE action='baseline' AND format_version=2").fetchone()
+            anchor = audit.compaction_anchor(baseline[0]) if baseline else None
+            if anchor == {k: expected[k] for k in ("count", "head", "last_id")}:
+                return
+            if anchor is not None and expected["last_id"] < anchor["last_id"]:
+                raise ValueError("checkpoint predates the last compaction; take a new full backup")
+            raise ValueError("checkpoint prefix mismatch")
         count = db.execute("SELECT COUNT(*) FROM events WHERE id<=?", (expected["last_id"],)).fetchone()[0]
-        if not row or row[0] != expected["head"] or count != expected["count"] or audit.identity(db) != expected["store"]:
+        if row[0] != expected["head"] or count != expected["count"]:
             raise ValueError("checkpoint prefix mismatch")
     elif state(db) != expected:
         raise ValueError("checkpoint does not match this database snapshot")

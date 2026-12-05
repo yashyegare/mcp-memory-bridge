@@ -13,8 +13,16 @@ undo another's change, and backups you can verify.
   tamper-evident audit log, so an overwrite is never a mystery.
 - **Safe concurrent writes.** Last-write-wins by default; opt in to
   compare-and-swap by value or by version when a change must not be lost.
+- **Organized memory.** Namespaces keep projects or users apart in one
+  database, facts can expire on their own (TTL), and JSON facts can be
+  queried by field.
+- **Live updates.** Subscribe to a fact and get notified when any client
+  changes it.
 - **Recoverable.** Signed checkpoints, online full and incremental backups,
-  and restores that are verified before they are published.
+  restores that are verified before they are published, and log compaction
+  that keeps the chain provable.
+- **Replicated.** Read-only followers stream and verify the leader's
+  hash-chained event log.
 - **Optional semantic search.** Find facts by meaning with a local embedding
   model, no vector database or API key.
 - **Ready to run as a service.** HTTP mode has per-client tokens stored as
@@ -53,9 +61,13 @@ it.
 
 ### What it looks like
 
-Two clients sharing one database. Cursor reads a fact, updates it with
-`expected_version`, and Claude Desktop's later update, based on the version it
-saw before, is rejected instead of silently overwriting Cursor's change:
+![Two MCP clients sharing one memory: a namespaced fact, a change notification, a rejected stale write, a JSON query, and the audit history](docs/demo.gif)
+
+The animation is rendered from a real session against the server
+(`python tools/make_demo_gif.py` regenerates it). Claude Desktop subscribes to
+a fact; Cursor updates it with `expected_version`; Claude Desktop is notified,
+and its own update, based on the version it saw before, is rejected instead of
+silently overwriting Cursor's change. The same exchange as text:
 
 ```text
 >>> [claude-desktop] memory_set(key='project/db', value='postgres')
@@ -76,12 +88,21 @@ CAS failed for 'project/db': expected version 2, current version is 4
 
 | Tool | What it does |
 |---|---|
-| `memory_set` | Store a fact. Last-write-wins, or conditional with `expected_value`, `expected_version`, or `require_absent` (create-only). Replies with the new version. |
-| `memory_get` | Read a fact with its source, timestamp, and version; `include_events` adds its write history. |
+| `memory_set` | Store a fact. Last-write-wins, or conditional with `expected_value`, `expected_version`, or `require_absent` (create-only). `ttl_seconds` makes it expire; `json_value` requires valid JSON. Replies with the new version. |
+| `memory_get` | Read a fact with its source, timestamp, version, and expiry; `include_events` adds its write history. |
 | `memory_list` | List facts by key prefix, paged (`limit`, then `after=<last key>`). |
+| `memory_query` | Find JSON facts by field, e.g. `path='$.status', equals='"open"'` (type-exact; paged). |
 | `memory_delete` | Delete a fact, optionally only if it still has `expected_version`. |
-| `memory_history` | Who wrote, deleted, or lost a CAS race on a key, and when; `include_reads` adds reads and search hits. |
+| `memory_history` | Who wrote, expired, deleted, or lost a CAS race on a key, and when; `include_reads` adds reads and search hits. |
 | `memory_search` | Find facts by meaning (needs the `[semantic]` extra). |
+
+Every tool takes an optional `namespace` (default: the server's
+`MCP_NAMESPACE`, or none). Namespaced facts are invisible to other namespaces,
+and a per-client HTTP token can be confined to one. Each fact is also the
+resource `memory://fact/<percent-encoded key>` (namespaced keys as
+`<namespace>::<key>`); `resources/subscribe` to it to receive
+`notifications/resources/updated` when any client changes, deletes, or expires
+it (stdio transport).
 
 ## How it works
 
@@ -298,13 +319,17 @@ Per client, via env — Claude Desktop's `mcpServers.env` works the same way.
 | `MCP_EMBEDDINGS` | unset = semantic search if the `[semantic]` extra is installed; `off` = lean server; `1` = require it |
 | `MCP_PRELOAD_MODEL` | `1` = start loading the embedding model in a background thread |
 | `MCP_LOG_READS` | `off` = `memory_get` becomes truly read-only (see design notes) |
+| `MCP_NAMESPACE` | default namespace for this server's tools (default: none) |
+| `MCP_READ_ONLY` | `1` = serve a replication follower: writes refused, reads never logged |
+| `MCP_WATCH_INTERVAL` | seconds between checks for subscribed facts (default 0.5) |
+| `MCP_REPLICATION_TOKEN` | for `mcp-memory-admin follow`: a leader credential with the `replicate` scope |
 | `MCP_MAX_KEY_LEN` / `MCP_MAX_VALUE_LEN` | input caps (defaults 256 / 16384 chars) |
 | `MCP_MAX_QUERY_LEN` | `memory_search` query cap (default 1024 chars) |
 | `MCP_MAX_PAGE_SIZE` | largest `limit` accepted by `memory_list` / `memory_history` (default 1000; default page 100) |
 | `MCP_TRANSPORT` | `stdio` (default, one subprocess per client) or `http` |
 | `MCP_HTTP_HOST` / `MCP_HTTP_PORT` | bind address for the HTTP transport (default localhost:8000) |
 | `MCP_AUTH_TOKEN` | shared HTTP bearer token, with caller-supplied attribution |
-| `MCP_AUTH_CLIENTS_FILE` | path to reloadable client token hashes and read/write scopes. Set exactly one HTTP credential option |
+| `MCP_AUTH_CLIENTS_FILE` | path to reloadable client token hashes, scopes (`read`, `write`, `replicate`), and optional namespace. Set exactly one HTTP credential option |
 | `MCP_ALLOWED_HOSTS` | comma-separated public hostnames (e.g. a Tailscale Funnel host) allowed past the SDK's DNS-rebinding `Host` check |
 | `MCP_ENABLE_DEMO_TOOLS` | `1` = add `lock_hold(seconds)` demo tool for contention demos |
 | `MCP_DEBUG_LOG` | path for JSON timing and outcome records with fact contents redacted |
@@ -319,6 +344,7 @@ mcp-memory-admin checkpoint memory.db /secure/heads/snapshot.json --key-file /se
 mcp-memory-admin backup memory.db full.zip --key-file /secure/checkpoint.key
 mcp-memory-admin incremental memory.db delta.zip --since full.zip --key-file /secure/checkpoint.key
 mcp-memory-admin restore full.zip recovered.db --incremental delta.zip --key-file /secure/checkpoint.key --expected-head <trusted-head>
+mcp-memory-admin compact memory.db   # then take a new full backup
 ```
 
 Versioned audit events commit with facts and vectors. Replay checks every fact's
@@ -334,20 +360,53 @@ authenticated heads before publishing to a new path. The retention command
 plans which complete generations to keep. Detailed upgrade steps, key custody,
 recovery commands, and durability limits are in [Recovery](docs/RECOVERY.md).
 
+`compact` replaces the whole event history with one baseline of the current
+state, after a full replay check. The baseline chains from the old head and
+records it, so a backup or checkpoint taken at that head still proves
+continuity, and incrementals and followers apply the compaction like any
+other event. History before it is gone, so take a backup first.
+
+## Replication
+
+A leader in HTTP mode can feed read-only followers:
+
+```sh
+export MCP_REPLICATION_TOKEN=...   # credential with scopes ["read", "replicate"]
+mcp-memory-admin follow http://leader:8000/mcp follower.db   # keeps syncing
+MCP_READ_ONLY=1 mcp-memory-bridge follower.db                # serve reads
+```
+
+The follower bootstraps from a verified snapshot, then pulls the events after
+its own head and applies them only if each one continues its hash chain, so
+it never copies the leader's tables and stops on any fork. Replication is
+single-leader and asynchronous. [Replication](docs/REPLICATION.md) covers the
+protocol, its guarantees and limits, and how it would extend to Raft leader
+election.
+
 ## Tests and benchmarks
 
-The suite includes 73 tests covering real subprocess and HTTP MCP
+The suite includes 107 tests covering real subprocess and HTTP MCP
 traffic, legacy migration, replay tampering, signed checkpoints, incremental
-recovery, credential reload, scopes, and forced process termination. The
-hung-server regression test confirms that a silent server produces a bounded
-client timeout. The semantic lifecycle and latency tests load the real embedding
+recovery, compaction, replication, change notifications, namespaces, TTLs,
+credential reload, scopes, and forced process termination. The hung-server
+regression test confirms that a silent server produces a bounded client
+timeout. The semantic lifecycle and latency tests load the real embedding
 model.
+
+`tests/test_properties.py` is a model-based randomized test: seeded random
+sequences of writes, conditional writes, deletes, TTLs, namespaces, JSON
+queries, compactions, and backups, each checked against a reference model,
+with replay verified throughout. CI runs 3 seeds; a sweep of 40 seeds (10,000
+operations) ran clean, and its first run found a real bug (see
+[docs/NOTES.md](docs/NOTES.md), section 5).
 
 ```sh
 python -m pytest tests/ -q
+MCP_PROPERTY_SEEDS=1-40 MCP_PROPERTY_STEPS=250 python -m pytest tests/test_properties.py
 python tools/crash_consistency.py --rounds 10
 python tools/bench_concurrency.py --clients 8 --writes 200 --synchronous FULL
 python tools/bench_mixed_http.py --clients 4 --operations 100
+python tools/bench_search.py --sizes 1000 5000 20000 50000
 ```
 
 The concurrency benchmark reports throughput, p50, p99, and failures after
@@ -366,8 +425,8 @@ metadata.
 
 The Docker image runs as UID/GID 10001. Make bind-mounted data directories
 writable by that identity, or mount a Docker-managed volume at `/data`.
-The server code is split into storage, audit, recovery, checkpoints, embeddings,
-HTTP transport, and telemetry modules.
+The server code is split into storage, audit, recovery, replication,
+checkpoints, embeddings, HTTP transport, and telemetry modules.
 
 ## Design decisions
 
@@ -398,14 +457,21 @@ HTTP transport, and telemetry modules.
   read-only get at the cost of read attribution.
 - **Identity follows the transport.** Stdio and shared-token HTTP accept
   caller-supplied labels. Per-client HTTP assigns identity at authentication
-  with read or read/write access to the shared store.
+  with read or read/write access to the shared store, optionally confined to
+  one namespace.
+- **Features are events, so replay stays exact.** Namespaces are key
+  prefixes (`<namespace>::<key>`), so they need no schema change. An expiry
+  is an `expire` event written with its `set`, and purging an expired fact
+  is an ordinary `delete` event. Compaction is a new baseline event. Replay,
+  backups, and followers therefore reproduce all of it from the log alone.
 - **Input caps.** Keys and values are length-capped (defaults 256 / 16384)
   because a shared TEXT store with no limits is one `memory_set` away from
   a bloated database.
-- **Semantic search without a vector DB.** Embeddings in a plain SQLite
-  table with brute-force cosine scoring in numpy. Search scans stored
-  vectors. Measured latency and possible indexing changes are covered in
-  [Scaling the store](docs/SCALING.md).
+- **Semantic search without a vector DB.** Embeddings live in a plain SQLite
+  table; each server process keeps them in one cached matrix, rebuilt only
+  when the store changes, and scores a query with one matrix-vector product
+  (about 50x faster than scanning rows; exact results). Measurements and the
+  path to sqlite-vec or HNSW are in [Scaling the store](docs/SCALING.md).
 - **Known trade-offs.** stdio keeps one server per client (the HTTP
   transport removes that limit when needed); values are plain TEXT;
   `memory_list` uses a prefix `LIKE` query, and write transactions serialize
@@ -415,7 +481,9 @@ HTTP transport, and telemetry modules.
 ## Debugging
 
 The debugging stories — stale spawned servers, the cross-thread SQLite
-crash, the stderr wedge (twice), and the import-order env footgun — live in
+crash, the stderr wedge (twice), the WAL switch that ignored `busy_timeout`,
+the JSON argument the SDK turned into a dict, and the import-order env
+footgun — live in
 [docs/NOTES.md](docs/NOTES.md), each with symptom, diagnosis, fix, and what
 it generalizes to.
 
@@ -426,7 +494,7 @@ corrupts stdio framing — stdout is the protocol channel; logs go to stderr.
 
 ## Verification
 
-The current version passed 73 tests locally and in the Python 3.11–3.13 CI
+The current version passed 107 tests locally and in the Python 3.11–3.13 CI
 matrix. A local recovery drill on November 10, 2026 exercised two clients,
 a rejected CAS, signed full and incremental backups, restore, replay, and
 rejection of tampered data, corrupt archives, and an incorrect checkpoint key.
@@ -448,7 +516,8 @@ src/mcp_memory_bridge/
   admin.py             # verify, checkpoint, back up, restore (mcp-memory-admin)
   audit.py             # versioned hash chain and replay
   checkpoints.py       # authenticated external checkpoints
-  recovery.py          # online full backups and event incrementals
+  recovery.py          # online full backups, event incrementals, apply_events
+  replication.py       # leader endpoints and the read-only follower
   storage.py           # schema and SQLite connection configuration
   embeddings.py        # lazy embedding model and its lock
   http_transport.py    # authentication, reload, operational endpoints
@@ -467,10 +536,13 @@ tools/
   live_hammer.py       # timed hammer for the live Claude Desktop race
   lock_demo.py         # deterministic lock-contention demo
   inspect_memory.py    # pretty-print the store / history / search log
+  bench_search.py      # semantic search: old scan vs cached vector index
+  make_demo_gif.py     # renders docs/demo.gif from a real session
 tests/                 # integration tests: real subprocesses, real wire protocol
 deploy/                # systemd unit + one-shot VM setup script
 docs/NOTES.md          # the debugging stories: what broke and why
 docs/JOURNEY.md        # how it was built: phases and recorded experiments
+docs/REPLICATION.md    # follower protocol, guarantees, and the path to Raft
 ```
 
 ## License

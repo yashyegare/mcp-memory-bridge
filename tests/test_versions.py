@@ -157,13 +157,14 @@ def test_versions_survive_backup_incremental_restore_and_replay(make_client, tmp
     assert _version(reader, "b") == expected_b
 
 
-def test_fact_without_set_event_reports_version_zero(make_client, tmp_path):
+def test_fact_without_set_event_reports_the_baseline_id(make_client, tmp_path):
     db = tmp_path / "m.db"
     client = _client(make_client, db)
     client.call_tool("memory_set", {"key": "seed", "value": "x"})  # creates the schema
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("INSERT INTO facts VALUES ('orphan', 'v', 'import', 't')")
-    assert _version(client, "orphan") == 0
+        baseline = conn.execute("SELECT MAX(id) FROM events WHERE action = 'baseline'").fetchone()[0]
+    assert _version(client, "orphan") == baseline
     new = _set_version(client.call_tool(
-        "memory_set", {"key": "orphan", "value": "w", "expected_version": 0}))
-    assert new > 0
+        "memory_set", {"key": "orphan", "value": "w", "expected_version": baseline}))
+    assert new > baseline

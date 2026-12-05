@@ -57,7 +57,7 @@ def initialize(conn: sqlite3.Connection, synchronous: str = "NORMAL") -> None:
                 key       TEXT PRIMARY KEY,   -- mirrors facts.key
                 embedding BLOB NOT NULL       -- normalized float32 vector (384 dims)
             );
-            """
+            """ + audit.EXPIRY_DDL
     )
     audit.migrate(conn)
     # Fact versions are looked up as the latest 'set' event per key, and

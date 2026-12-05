@@ -120,6 +120,13 @@ def _restore_full(archive: Path, staged: Path, key: bytes | None) -> None:
             checkpoints.check(db, manifest["state"])
 
 
+def _create_expiry_table(db: sqlite3.Connection) -> None:
+    # executescript() would commit the caller's transaction, so run the DDL
+    # statement by statement.
+    for statement in filter(str.strip, audit.EXPIRY_DDL.split(";")):
+        db.execute(statement)
+
+
 def _apply(archive: Path, staged: Path, key: bytes | None) -> None:
     with ZipFile(archive) as bundle:
         if sorted(bundle.namelist()) != ["events.json", "manifest.json"]:
@@ -136,25 +143,63 @@ def _apply(archive: Path, staged: Path, key: bytes | None) -> None:
     with closing(sqlite3.connect(staged)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         checkpoints.check(db, manifest["from"])
-        last = manifest["from"]["last_id"]
-        head = manifest["from"]["head"]
-        for record in records:
-            if not isinstance(record, list) or len(record) != 10:
-                raise ValueError("invalid incremental event")
-            if type(record[0]) is not int or record[0] <= last or record[6] != head or record[8] != 2:
-                raise ValueError("incremental event order or predecessor mismatch")
-            if record[3] == "baseline":
-                raise ValueError("incremental cannot replace the baseline")
-            record[-1] = audit.decode_vector(record[-1])
-            db.execute(f"INSERT INTO events ({audit.RECORD_FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", record)
-            last, head = record[0], record[7]
-        audit.verify(db)
-        facts, vectors = audit.replay_state(db)
-        db.execute("DELETE FROM facts")
-        db.execute("DELETE FROM fact_embeddings")
-        db.executemany(f"INSERT INTO facts ({audit.FACT_FIELDS}) VALUES (?, ?, ?, ?)", facts.values())
-        db.executemany("INSERT INTO fact_embeddings (key, embedding) VALUES (?, ?)", vectors.items())
+        apply_events(db, records, manifest["from"]["last_id"], manifest["from"]["head"])
         checkpoints.check(db, manifest["state"])
+
+
+def apply_events(db: sqlite3.Connection, records: list, last: int, head: str) -> tuple[int, str]:
+    """Append events that continue the chain at (last, head), then rebuild
+    the live tables from replay. Records are lists in RECORD_FIELDS order
+    with base64 vectors, as incrementals and the replication stream carry
+    them. Each must follow its predecessor's hash. A baseline is accepted
+    only as a compaction of exactly this state: it must name the current
+    head and count and hold the state replay produces here; the events it
+    replaces are then deleted, as on the source. The caller holds BEGIN
+    IMMEDIATE and commits. Returns the new (last_id, head)."""
+    for record in records:
+        if not isinstance(record, list) or len(record) != 10:
+            raise ValueError("invalid event record")
+        if type(record[0]) is not int or record[0] <= last or record[6] != head or record[8] != 2:
+            raise ValueError("event order or predecessor mismatch")
+        record = [*record[:-1], audit.decode_vector(record[-1])]
+        if record[3] == "baseline":
+            _check_compaction(db, record, last, head)
+        db.execute(f"INSERT INTO events ({audit.RECORD_FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", record)
+        if record[3] == "baseline":
+            db.execute("DELETE FROM events WHERE id < ?", (record[0],))
+        last, head = record[0], record[7]
+    audit.verify(db)
+    rebuild_live_tables(db)
+    return last, head
+
+
+def _check_compaction(db: sqlite3.Connection, record: list, last: int, head: str) -> None:
+    anchor = audit.compaction_anchor(record[5])
+    count, _ = audit.verify(db)
+    if anchor != {"count": count, "head": head, "last_id": last}:
+        raise ValueError("a baseline can only arrive as a compaction of the current head")
+    state = json.loads(record[5])
+    if state.get("store") != audit.identity(db):
+        raise ValueError("compaction belongs to a different store")
+    facts, vectors, expiries = audit.replay_state(db)
+    expected = {
+        "facts": [list(facts[key]) for key in sorted(facts)],
+        "embeddings": [[key, audit.encode_vector(vectors[key])] for key in sorted(vectors)],
+        "expiries": [[key, expiries[key]] for key in sorted(expiries)],
+    }
+    if {k: state.get(k) for k in expected} != expected:
+        raise ValueError("compaction snapshot differs from the replayed state")
+
+
+def rebuild_live_tables(db: sqlite3.Connection) -> None:
+    facts, vectors, expiries = audit.replay_state(db)
+    db.execute("DELETE FROM facts")
+    db.execute("DELETE FROM fact_embeddings")
+    db.executemany(f"INSERT INTO facts ({audit.FACT_FIELDS}) VALUES (?, ?, ?, ?)", facts.values())
+    db.executemany("INSERT INTO fact_embeddings (key, embedding) VALUES (?, ?)", vectors.items())
+    _create_expiry_table(db)  # a full backup taken before TTL support lacks it
+    db.execute("DELETE FROM fact_expiry")
+    db.executemany("INSERT INTO fact_expiry (key, expires_at) VALUES (?, ?)", expiries.items())
 
 
 def restore(archive: Path, destination: Path, incrementals: list[Path] | None = None,

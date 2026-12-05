@@ -93,6 +93,39 @@ To switch databases, stop the server, point its configured DB path at the
 recovered file, and restart it. Preserve the full backup and every incremental
 needed to reach a recovery point.
 
+## Compaction
+
+```sh
+mcp-memory-admin backup memory.db before-compact.zip --key-file /secure/checkpoint.key
+mcp-memory-admin compact memory.db
+mcp-memory-admin backup memory.db full-002.zip --key-file /secure/checkpoint.key
+```
+
+The event log grows with every write, read log, and vector. `compact` takes
+the write lock, verifies the whole chain with replay, appends one baseline
+holding the current facts, vectors, and expiries, and deletes every earlier
+event. Running servers wait for the lock and continue afterwards.
+
+The new baseline chains from the old head and records it (`compacted_from`:
+head, event count, last ID), and it carries the store identity forward.
+`verify` checks the compacted chain from that recorded head, so a checkpoint
+or backup taken at exactly that head proves the compacted store continues
+it. An incremental `--since` that backup includes the compaction: restore
+accepts the baseline only if its snapshot equals the state it has replayed
+to that point, then deletes the replaced events just as the source did.
+Replication followers apply it the same way.
+
+History before the compaction is gone. An incremental since any older backup
+or checkpoint is refused ("predates the last compaction"), and
+`memory_history` starts at the compaction. Take a backup immediately before
+compacting if that history matters, and a new full backup afterwards to
+start a fresh incremental series.
+
+Fact versions keep working: a fact with no surviving `set` event reports the
+new baseline's ID, which is higher than any version before it, so a
+compare-and-swap based on a version read before compaction fails safely
+instead of matching by accident.
+
 ## Retention policy
 
 ```sh

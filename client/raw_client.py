@@ -250,6 +250,39 @@ class RawMCPClient:
         """
         return self._request("tools/call", params={"name": name, "arguments": arguments})
 
+    def read_resource(self, uri: str) -> dict:
+        """resources/read. Returns the raw ReadResourceResult."""
+        return self._request("resources/read", params={"uri": uri})
+
+    def subscribe(self, uri: str) -> dict:
+        """resources/subscribe: ask for notifications/resources/updated."""
+        return self._request("resources/subscribe", params={"uri": uri})
+
+    def unsubscribe(self, uri: str) -> dict:
+        return self._request("resources/unsubscribe", params={"uri": uri})
+
+    def wait_for_notification(self, method: str, timeout: float = 5.0) -> dict:
+        """Return the next notification with this method, including one that
+        arrived while an earlier request was waiting for its response.
+        Raises ConnectionError if none arrives within timeout."""
+        for index, message in enumerate(self._notifications):
+            if message.get("method") == method:
+                return self._notifications.pop(index)
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ConnectionError(f"no {method!r} notification within {timeout}s")
+            message = self._recv(remaining)
+            if "id" in message:
+                if "method" in message:  # a server request: answer so it never blocks
+                    self._send({"jsonrpc": "2.0", "id": message["id"],
+                                "error": {"code": -32601, "message": "Method not found (raw client)"}})
+                continue
+            if message.get("method") == method:
+                return message
+            self._notifications.append(message)
+
     # ------------------------------------------------------------------ #
     # Teardown                                                           #
     # ------------------------------------------------------------------ #

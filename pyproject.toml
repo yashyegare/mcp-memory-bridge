@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-memory-bridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared SQLite-backed memory for MCP clients, with an audit trail, recovery tools, and optional semantic search."
 readme = "README.md"
 license = "MIT"
@@ -27,6 +27,7 @@ classifiers = [
 dependencies = [
     "mcp>=2.2,<3",
     "numpy>=1.24",
+    "pydantic>=2",  # also required by mcp; imported directly for argument validation
 ]
 
 [project.optional-dependencies]
