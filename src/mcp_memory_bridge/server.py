@@ -55,6 +55,7 @@ Run it (usually via your MCP host, not directly):
 
 import argparse
 import functools
+import json
 import os
 import sqlite3
 import sys
@@ -240,6 +241,30 @@ _FACT_WITH_VERSION = (
 )
 
 
+def _check_json(text: str, what: str) -> None:
+    try:
+        json.loads(text)
+    except ValueError as exc:
+        raise ToolError(f"{what} is not valid JSON: {exc}") from None
+
+
+def _like_prefix(prefix: str) -> str:
+    # Escape LIKE wildcards in the prefix, and tell SQLite which escape
+    # character we used: without ESCAPE '\', "\%" is just backslash-percent
+    # (a literal backslash followed by a wildcard), so a prefix containing
+    # % or _ would silently match more than the caller asked for.
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _page(rows: list, page: int, line) -> str:
+    more = len(rows) > page
+    rows = rows[:page]
+    out = "\n".join(line(r) for r in rows)
+    if more:
+        out += f"\n(more results: pass after={rows[-1]['key']!r})"
+    return out
+
+
 def _check_version(expected_version: int | None) -> None:
     if expected_version is not None and expected_version < 0:
         raise ToolError(f"expected_version must be >= 0 (got {expected_version})")
@@ -362,6 +387,7 @@ def memory_set(
     expected_value: str | None = None,
     require_absent: bool = False,
     expected_version: int | None = None,
+    json_value: bool = False,
 ) -> str:
     """Store a fact. Default is last-write-wins (unconditional overwrite).
 
@@ -380,13 +406,18 @@ def memory_set(
     for read-modify-write. The reply gives the new version.
 
     expected_value, require_absent and expected_version are mutually
-    exclusive. Every attempt is logged -- successful writes as 'set', failed CAS/
+    exclusive.
+
+    json_value=True rejects the write unless value is valid JSON, so the
+    fact can be searched by field with memory_query. Every attempt is logged -- successful writes as 'set', failed CAS/
     create-only attempts as 'cas_fail' -- so see memory_history to debug
     who tried to write what, and who lost."""
     # Prepare the vector before entering the serialized database phase.
     cid = _client_id(ctx, client_id, write=True)
     _validate(key, value)
     _check_conditions(expected_value, require_absent, expected_version)
+    if json_value:
+        _check_json(value, "value")
     # Model work is serialized by its own lock and does not block DB reads.
     embedding = embeddings._embed([f"{key}: {value}"])[0].tobytes() if EMBEDDINGS_ENABLED else None
     return _guarded_set(key, value, cid, embedding, expected_value, require_absent, expected_version)
@@ -439,24 +470,58 @@ def memory_list(ctx: Context, prefix: str = "", limit: int | None = None, after:
     order, at most `limit` per call (default 100). When more remain, the
     reply ends with a line naming the `after` value for the next page."""
     page = _page_size(limit)
-    # Escape LIKE wildcards in the prefix, and tell SQLite which escape
-    # character we used: without ESCAPE '\', "\%" is just backslash-percent
-    # (a literal backslash followed by a wildcard), so a prefix containing
-    # % or _ would silently match more than the caller asked for.
-    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     rows = _db().execute(
         "SELECT key, value, source_client, updated_at FROM facts "
         "WHERE key LIKE ? ESCAPE '\\' AND key > ? ORDER BY key LIMIT ?",
-        (escaped + "%", after, page + 1),
+        (_like_prefix(prefix), after, page + 1),
     ).fetchall()
     if not rows:
         return f"(no facts matching prefix {prefix!r})"
-    more = len(rows) > page
-    rows = rows[:page]
-    out = "\n".join(f"{r['key']} = {r['value']}  (source: {r['source_client']})" for r in rows)
-    if more:
-        out += f"\n(more results: pass after={rows[-1]['key']!r})"
-    return out
+    return _page(rows, page, lambda r: f"{r['key']} = {r['value']}  (source: {r['source_client']})")
+
+
+@mcp.tool()
+@_tool_guard
+@_db_guard
+def memory_query(
+    ctx: Context,
+    path: str,
+    equals: str | None = None,
+    prefix: str = "",
+    limit: int | None = None,
+    after: str = "",
+) -> str:
+    """Find JSON facts by field. path is a SQLite JSON path such as
+    '$.status' or '$.tags[0]'. With equals (a JSON literal: '"open"', '3',
+    'true', 'null'), returns facts whose field has that exact value and JSON
+    type; without it, returns facts where the field exists. Facts whose value
+    is not valid JSON are skipped. Paged like memory_list."""
+    page = _page_size(limit)
+    if not path.startswith("$"):
+        raise ToolError("path must be a JSON path starting with '$', e.g. '$.status'")
+    if equals is not None:
+        _check_json(equals, "equals")
+    try:
+        rows = _db().execute(
+            # CASE guarantees the JSON functions only see valid JSON; SQLite
+            # does not promise to evaluate AND terms in written order.
+            "SELECT key, value, source_client FROM ("
+            "  SELECT key, value, source_client,"
+            "    CASE WHEN json_valid(value) THEN json_type(value, ?) END AS jtype,"
+            "    CASE WHEN json_valid(value) THEN json_extract(value, ?) END AS jvalue"
+            "  FROM facts WHERE key LIKE ? ESCAPE '\\' AND key > ?"
+            ") WHERE jtype IS NOT NULL "
+            "AND (? IS NULL OR (jtype = json_type(?) AND jvalue IS json_extract(?, '$'))) "
+            "ORDER BY key LIMIT ?",
+            (path, path, _like_prefix(prefix), after, equals, equals, equals, page + 1),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "JSON path" in str(exc) or "json" in str(exc).lower():
+            raise ToolError(f"invalid JSON path {path!r}: {exc}") from None
+        raise
+    if not rows:
+        return f"(no JSON facts match {path}" + (f" = {equals}" if equals is not None else "") + ")"
+    return _page(rows, page, lambda r: f"{r['key']} = {r['value']}  (source: {r['source_client']})")
 
 
 @mcp.tool()
