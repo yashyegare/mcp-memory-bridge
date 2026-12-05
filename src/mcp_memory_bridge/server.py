@@ -104,6 +104,17 @@ MAX_PAGE_SIZE = int(os.environ.get("MCP_MAX_PAGE_SIZE", "1000"))
 # process holds the write lock, even at busy_timeout=0), at the cost of
 # losing read attribution in the audit trail.
 LOG_READS = os.environ.get("MCP_LOG_READS", "1") != "off"
+# Read-only replica: serve a follower database (see replication.py). Any
+# local write, including read logging, would fork its log from the
+# leader's, so writes are refused and reads are never logged.
+READ_ONLY = os.environ.get("MCP_READ_ONLY", "") == "1"
+if READ_ONLY:
+    LOG_READS = False
+
+
+def _refuse_on_replica() -> None:
+    if READ_ONLY:
+        raise ToolError("this server is a read-only replica (MCP_READ_ONLY=1); write to the leader")
 # Phase 4C: HTTP transport. stdio stays the default (one server subprocess
 # per client); MCP_TRANSPORT=http serves streamable-HTTP instead, so remote
 # clients can share ONE server (and one store) over the network. The
@@ -521,6 +532,7 @@ def memory_set(
     create-only attempts as 'cas_fail' -- so see memory_history to debug
     who tried to write what, and who lost."""
     # Prepare the vector before entering the serialized database phase.
+    _refuse_on_replica()
     cid = _client_id(ctx, client_id, write=True)
     _validate(key, value)
     ns = _namespace(ctx, namespace)
@@ -691,8 +703,9 @@ def _guarded_search(query: str, query_vec, cid: str, top_k: int, ns: str = "") -
     scored.sort(key=lambda pair: pair[0], reverse=True)
     top = scored[: max(1, top_k)]
     best_key, best_score = top[0][1]["key"], top[0][0]
-    with _db():
-        _log(cid, "search", best_key, f"query={query!r} score={best_score:.3f}")
+    if not READ_ONLY:
+        with _db():
+            _log(cid, "search", best_key, f"query={query!r} score={best_score:.3f}")
     lines = [
         f"{_logical(ns, row['key'])} = {row['value']}  (cosine {score:.3f}, source: {row['source_client']})"
         for score, row in top
@@ -744,6 +757,7 @@ def memory_delete(
     With expected_version, deletes only if the fact still has that version
     (as memory_get reported); otherwise the attempt is logged as cas_fail
     and rejected."""
+    _refuse_on_replica()
     cid = _client_id(ctx, client_id, write=True)
     _validate(key)
     _check_version(expected_version)
@@ -782,6 +796,7 @@ if os.environ.get("MCP_ENABLE_DEMO_TOOLS") == "1":
     @_db_guard
     def lock_hold(ctx: Context, seconds: float = 2.0) -> str:
         """[demo] Hold the SQLite write lock for `seconds`, then commit."""
+        _refuse_on_replica()
         cid = _client_id(ctx, write=True)
         with _db():
             _log(cid, "demo-lock-hold", None, None)
@@ -823,7 +838,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     embeddings._maybe_preload_model()
     if TRANSPORT == "http":
-        http_transport.run(mcp, _operational_state, METRICS)
+        http_transport.run(mcp, _operational_state, METRICS, database=DB_PATH)
     else:
         mcp.run(transport="stdio")
 

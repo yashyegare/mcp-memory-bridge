@@ -17,7 +17,7 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 LOGGER = logging.getLogger("memory.auth")
 NAMESPACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")  # same rule as server.NAMESPACE_RE
@@ -88,8 +88,11 @@ class Credentials:
                 raise ValueError("expected token_sha256 and scopes (and optionally namespace)")
             if not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest):
                 raise ValueError("token_sha256 must be a lowercase SHA-256 digest")
-            if not isinstance(scopes, list) or scopes not in (["read"], ["read", "write"], ["write", "read"]):
-                raise ValueError("scopes must grant read, or read and write")
+            # read is required; write and replicate are optional. replicate
+            # streams the whole event log, every namespace included.
+            if (not isinstance(scopes, list) or len(set(scopes)) != len(scopes) or "read" not in scopes
+                    or not set(scopes) <= {"read", "write", "replicate"}):
+                raise ValueError("scopes must grant read, optionally with write and replicate")
             if digest in seen:
                 raise ValueError("each client must have a unique token hash")
             seen.add(digest)
@@ -99,6 +102,8 @@ class Credentials:
                 # the tools can enforce it without another lookup.
                 if not isinstance(namespace, str) or not NAMESPACE_RE.fullmatch(namespace):
                     raise ValueError("namespace must be 1-64 letters, digits, '.', '_' or '-'")
+                if "replicate" in scopes:
+                    raise ValueError("a namespace-bound credential cannot have the replicate scope")
                 scopes = [*scopes, f"namespace:{namespace}"]
             credentials.append((digest, client_id, scopes))
         return credentials
@@ -157,7 +162,16 @@ def authenticated_app(app, credentials: Credentials, security, metrics):
     return middleware
 
 
-def run(mcp, state, metrics) -> None:
+def _may_replicate(request: Request) -> bool:
+    """Shared-token servers trust every caller fully; per-client credentials
+    need the replicate scope."""
+    user = request.scope.get("user")
+    if user is None:
+        return not os.environ.get("MCP_AUTH_CLIENTS_FILE", "")
+    return isinstance(user, AuthenticatedUser) and "replicate" in user.scopes
+
+
+def run(mcp, state, metrics, database: str | None = None) -> None:
     try:
         credentials = Credentials(os.environ.get("MCP_AUTH_CLIENTS_FILE", ""), os.environ.get("MCP_AUTH_TOKEN", ""))
     except (OSError, ValueError):
@@ -181,6 +195,30 @@ def run(mcp, state, metrics) -> None:
         except (sqlite3.Error, ValueError):
             return PlainTextResponse("database unavailable\n", status_code=503)
         return PlainTextResponse(metrics.render(values), media_type="text/plain; version=0.0.4")
+
+    if database is not None:
+        from . import replication
+
+        @mcp.custom_route("/replication/snapshot", methods=["GET"])
+        async def replication_snapshot(request):
+            if not _may_replicate(request):
+                return JSONResponse({"error": "credential lacks the replicate scope"}, status_code=403)
+            body = await anyio.to_thread.run_sync(replication.snapshot_bytes, database)
+            return Response(body, media_type="application/zip")
+
+        @mcp.custom_route("/replication/events", methods=["GET"])
+        async def replication_events(request):
+            if not _may_replicate(request):
+                return JSONResponse({"error": "credential lacks the replicate scope"}, status_code=403)
+            try:
+                after_id = int(request.query_params["after_id"])
+                head = request.query_params["head"]
+                limit = int(request.query_params.get("limit", "500"))
+            except (KeyError, ValueError):
+                return JSONResponse({"error": "after_id and head are required"}, status_code=400)
+            status, body = await anyio.to_thread.run_sync(
+                replication.events_after, database, after_id, head, limit)
+            return JSONResponse(body, status_code=status)
 
     public_hosts = [h.strip() for h in os.environ.get("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
     security = TransportSecuritySettings(
