@@ -2,21 +2,88 @@
 
 [![tests](https://github.com/yashyegare/mcp-memory-bridge/actions/workflows/tests.yml/badge.svg)](https://github.com/yashyegare/mcp-memory-bridge/actions/workflows/tests.yml)
 
-MCP clients running separate tool processes need a common store to share
-facts. This project provides a SQLite-backed memory server that multiple
-clients can read and write, plus a hand-written JSON-RPC client for exercising
-the protocol over stdio and HTTP.
+**Shared memory for your AI tools.** Point Claude Desktop, Cursor, or any other
+MCP client at the same SQLite file and they all read and write the same facts,
+with a record of who wrote what, optional checks so one client can't silently
+undo another's change, and backups you can verify.
 
-Current features include
+- **One store, many clients.** Every client that uses the same database file
+  sees the same memory, over stdio or authenticated HTTP.
+- **Know who changed what.** Every write is attributed and kept in a
+  tamper-evident audit log, so an overwrite is never a mystery.
+- **Safe concurrent writes.** Last-write-wins by default; opt in to
+  compare-and-swap by value or by version when a change must not be lost.
+- **Recoverable.** Signed checkpoints, online full and incremental backups,
+  and restores that are verified before they are published.
+- **Optional semantic search.** Find facts by meaning with a local embedding
+  model, no vector database or API key.
+- **Ready to run as a service.** HTTP mode has per-client tokens stored as
+  hashes, read and write scopes, and revocation that applies immediately,
+  plus authenticated health and metrics endpoints, redacted debug logs, and
+  a non-root Docker image.
 
-- Shared facts with source attribution, last-write-wins, and atomic
-  compare-and-swap by value or by version.
-- Versioned audit events and replay checks for facts and embeddings.
-- HMAC authenticated checkpoints, online full backups, and incremental restore.
-- HTTP client identities, token hashes, live revocation, and read/write scopes.
-- Authenticated health and metrics endpoints, redacted debug logs, and a
-  non-root Docker image.
-- Optional semantic search with a local embedding model.
+The repository also includes a hand-written MCP client (no SDK) for
+exercising the protocol over stdio and HTTP.
+
+## Quick start
+
+You need [uv](https://docs.astral.sh/uv/); the server runs on Python
+3.11–3.13. Add this to
+`claude_desktop_config.json` (or your MCP host's equivalent) and restart the
+host:
+
+```json
+{
+  "mcpServers": {
+    "memory": {
+      "command": "uvx",
+      "args": [
+        "--from", "git+https://github.com/yashyegare/mcp-memory-bridge",
+        "mcp-memory-bridge", "/absolute/path/to/memory.db"
+      ],
+      "env": { "MCP_CLIENT_ID": "claude-desktop" }
+    }
+  }
+}
+```
+
+Give each other client the same database path and its own `MCP_CLIENT_ID`.
+Then ask your assistant to remember something, and ask another client about
+it.
+
+### What it looks like
+
+Two clients sharing one database. Cursor reads a fact, updates it with
+`expected_version`, and Claude Desktop's later update, based on the version it
+saw before, is rejected instead of silently overwriting Cursor's change:
+
+```text
+>>> [claude-desktop] memory_set(key='project/db', value='postgres')
+set 'project/db' (from claude-desktop, version 2)
+>>> [cursor] memory_get(key='project/db')
+project/db = postgres  (source: claude-desktop, updated: 2026-12-05T17:15:23.328Z, version: 2)
+>>> [cursor] memory_set(key='project/db', value='sqlite', expected_version=2)
+set 'project/db' (from cursor, version 4)
+>>> [claude-desktop] memory_set(key='project/db', value='mysql', expected_version=2)
+CAS failed for 'project/db': expected version 2, current version is 4
+>>> [claude-desktop] memory_history(key='project/db')
+2026-12-05T17:15:23.328Z claude-desktop    set: postgres
+2026-12-05T17:15:23.332Z         cursor    set: sqlite
+2026-12-05T17:15:23.333Z claude-desktop cas_fail: expected version 2, current version is 4
+```
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `memory_set` | Store a fact. Last-write-wins, or conditional with `expected_value`, `expected_version`, or `require_absent` (create-only). Replies with the new version. |
+| `memory_get` | Read a fact with its source, timestamp, and version; `include_events` adds its write history. |
+| `memory_list` | List facts by key prefix, paged (`limit`, then `after=<last key>`). |
+| `memory_delete` | Delete a fact, optionally only if it still has `expected_version`. |
+| `memory_history` | Who wrote, deleted, or lost a CAS race on a key, and when; `include_reads` adds reads and search hits. |
+| `memory_search` | Find facts by meaning (needs the `[semantic]` extra). |
+
+## How it works
 
 **Two transport modes share one store.**
 
@@ -55,39 +122,15 @@ Stdio clients each launch a server process and share the same database path.
 HTTP clients connect to a single running server. A TLS proxy can expose the HTTP
 transport for remote use.
 
-## Verification and recorded experiments
+## Install options
 
-The current version passed 73 tests locally and in the Python 3.11–3.13 CI
-matrix. A local recovery drill on November 10, 2026 exercised two clients,
-a rejected CAS, signed full and incremental backups, restore, replay, and
-rejection of tampered data, corrupt archives, and an incorrect checkpoint key.
-
-Published benchmarks include 1, 4, 8, and 16 clients in NORMAL and FULL sync
-modes. The mixed HTTP workload measured lower read latency alongside higher
-write-tail latency after moving write embeddings outside the database lock.
-See [measurements and reproduction commands](docs/SCALING.md).
-
-The development experiments below record earlier runs
-
-- Claude Desktop and the raw client overwrote the same key, with Desktop's
-  value lasting 124 ms before another write replaced it.
-- A contention run completed approximately 2,500 writes across two clients
-  with zero protocol errors.
-- A semantic query for appearance preferences retrieved a theme fact whose
-  wording differed from the query.
-- A previous deployment demonstrated authenticated HTTP access from a laptop
-  through a tunnel to a GCP VM.
-
-## Install
-
-Requires Python 3.11–3.13. The package is not on PyPI yet, so install it
-from GitHub.
+The package is not on PyPI yet, so install it from GitHub.
 
 ```sh
 # Run without installing anything permanently (uv):
 uvx --from git+https://github.com/yashyegare/mcp-memory-bridge mcp-memory-bridge ~/mcp-memory.db
 
-# Or install the commands with pip or pipx:
+# Or install the commands with pipx (or pip):
 pipx install git+https://github.com/yashyegare/mcp-memory-bridge
 ```
 
@@ -103,31 +146,10 @@ pipx install "mcp-memory-bridge[semantic] @ git+https://github.com/yashyegare/mc
 Semantic search switches on automatically when the extra is installed. Set
 `MCP_EMBEDDINGS=off` to force lean mode, or `MCP_EMBEDDINGS=1` to require it.
 
-### Use it from Claude Desktop or another MCP host
-
-Add a server entry to `claude_desktop_config.json` (or your host's
-equivalent). Every client that points at the same database file shares the
-same memory.
-
-```json
-{
-  "mcpServers": {
-    "memory": {
-      "command": "uvx",
-      "args": [
-        "--from", "git+https://github.com/yashyegare/mcp-memory-bridge",
-        "mcp-memory-bridge", "/absolute/path/to/memory.db"
-      ],
-      "env": { "MCP_CLIENT_ID": "claude-desktop" }
-    }
-  }
-}
-```
-
-With `pipx install`, use `"command": "mcp-memory-bridge"` and pass just the
-database path in `args`. `python -m mcp_memory_bridge <db>` also works.
-Configs that still run `server/memory_server.py` from a checkout keep
-working through a compatibility launcher.
+With `pipx install`, a host config uses `"command": "mcp-memory-bridge"` and
+passes just the database path in `args`. `python -m mcp_memory_bridge <db>`
+also works. Configs that still run `server/memory_server.py` from a checkout
+keep working through a compatibility launcher.
 
 ### Try it from Python
 
@@ -195,132 +217,7 @@ both the MCP handshake and storage under the non-root user.
 In the remaining examples, `python` refers to an environment with the package
 installed, and the tool scripts run from the repository root.
 
-## Project layout
-
-```
-src/mcp_memory_bridge/
-  server.py            # SQLite-backed shared memory server (mcp-memory-bridge)
-  admin.py             # verify, checkpoint, back up, restore (mcp-memory-admin)
-  audit.py             # versioned hash chain and replay
-  checkpoints.py       # authenticated external checkpoints
-  recovery.py          # online full backups and event incrementals
-  storage.py           # schema and SQLite connection configuration
-  embeddings.py        # lazy embedding model and its lock
-  http_transport.py    # authentication, reload, operational endpoints
-  telemetry.py         # process counters and redacted debug records
-client/
-  raw_client.py        # hand-rolled MCP clients: stdio + HTTP, handshake, tools/*
-server/
-  test_server.py       # trivial SDK server (echo, add) — Phase 1 target
-  memory_server.py     # compatibility launcher for older configs
-tools/
-  memory_admin.py      # compatibility launcher for mcp-memory-admin
-  crash_consistency.py # repeated forced termination and recovery checks
-  bench_concurrency.py # stdio write throughput and latency
-  bench_mixed_http.py  # embedded writes and unlogged HTTP reads
-  stress_concurrent.py # multi-client write race harness
-  live_hammer.py       # timed hammer for the live Claude Desktop race
-  lock_demo.py         # deterministic lock-contention demo
-  inspect_memory.py    # pretty-print the store / history / search log
-tests/                 # integration tests: real subprocesses, real wire protocol
-deploy/                # systemd unit + one-shot VM setup script
-docs/NOTES.md          # the debugging stories: what broke and why
-```
-
-## How it's built
-
-### Phase 1 — raw MCP client (no SDK)
-
-Implemented by hand against `test_server.py`:
-
-- newline-delimited JSON-RPC framing over stdio
-- `initialize` → capabilities → `notifications/initialized` (a *notification*:
-  no `id`, no reply expected — sending it as a request deadlocks both sides)
-- response matching by `id` on a reader thread + queue (notifications and
-  server-initiated requests interleave; "read the next line" is not enough)
-- read timeouts, so a hung server can't hang the client
-- protocol-level errors (JSON-RPC `error` → `MCPError`) distinguished from
-  tool-level errors (successful response with `isError: true`)
-
-### Phase 2 — shared memory server
-
-Tools: `memory_set` (with optional CAS) · `memory_get` · `memory_list` ·
-`memory_delete` · `memory_search` · `memory_history`. `memory_list` pages in
-key order (`limit`, then `after=<last key>`); `memory_history` returns the
-latest `limit` events. `memory_get` reports each fact's version; pass it
-back as `expected_version` to `memory_set` or `memory_delete` for a safe
-read-modify-write. SQLite in WAL mode;
-every mutation is attributed (`source_client`) and appended to an `events`
-audit table.
-
-> **SDK version note:** this project uses **mcp 2.x**, where `FastMCP` was
-> renamed `MCPServer` (`from mcp.server.mcpserver import MCPServer`). Most
-> tutorials still show the 1.x `FastMCP` import, which fails on 2.x.
-
-### Phase 3 — two clients, one database
-
-The live experiment: `tools/live_hammer.py` wrote `live/color` every 300 ms
-(attributed `raw-hammer`) while Claude Desktop — registered via `mcpServers`
-in `claude_desktop_config.json` with `MCP_CLIENT_ID=claude-desktop` — was
-asked mid-stream to set the same key to `magenta`. One shared `memory.db`.
-
-```
-#4279 09:21:59.401 raw-hammer      set: live/color=hammer-305
-#4281 09:21:59.583 claude-desktop  set: live/color=magenta   <- mid-stream
-#4282 09:21:59.707 raw-hammer      set: live/color=hammer-306  <- 124 ms later
-```
-
-Desktop's write held as the live value for **124 ms** before last-write-wins
-took it back; 2.2 s later Desktop read `hammer-312` — it **observed its own
-write being overwritten**, attributed end-to-end by the events table.
-
-Three things broke along the way — stale spawned servers, a cross-thread
-SQLite crash, and an undrained stderr wedge (twice). Each is a general
-engineering lesson; the full stories are in [docs/NOTES.md](docs/NOTES.md).
-
-**Deterministic repro** (no Desktop needed) — `lock_demo.py` holds the write
-lock in client A while client B writes:
-
-```bash
-python tools\lock_demo.py          # busy_timeout=0: break
-python tools\lock_demo.py --queue  # busy_timeout=5000: heal
-```
-
-- `busy_timeout=0` — B's write rejected in 0.02 s with a legible tool-level
-  error; the audit trail shows it never landed. Fail-fast: the other
-  conflict policy.
-- `busy_timeout=5000` — B's write waits ~2.4 s, then commits with
-  attribution. Queuing, not erroring: the production path behind LWW.
-
-### Phase 4 — semantic recall + audit CLI
-
-With embeddings enabled, `memory_set` embeds the fact (`"key: value"`, all-MiniLM-L6-v2, 384-dim
-float32 BLOB in `fact_embeddings`); `memory_search(query, top_k)` embeds the
-query and ranks by cosine similarity in plain numpy — no vector DB. Query
-words need not appear in any stored fact. Searches that find a match are audit-logged.
-
-Design notes: the model loads **lazily** on first embedding use (per-process
-singleton, single-flight lock) — eager loading would tax every client spawn,
-since each MCP client runs its own server subprocess. Once the model is
-cached, the server defaults HF Hub to offline mode, respecting an explicit
-environment override. `MCP_EMBEDDINGS=off` enables lean mode.
-`MCP_PRELOAD_MODEL=1` starts loading the model in a background thread.
-
-`tests/test_perf_benchmarks.py` enforces the latency claims on a ~200-fact
-store: warm `memory_set` < 100 ms and `memory_search` < 50 ms (medians; CI
-gets 4× headroom).
-
-The audit trail is also a tool: `memory_history(key, include_reads)` returns
-per-key attribution history (writes, failed CAS attempts, optionally reads
-and search hits), and `tools/inspect_memory.py` pretty-prints the store:
-
-```bash
-python tools\inspect_memory.py --db memory.db    # overview
-python tools\inspect_memory.py --key live/color  # one key's history
-python tools\inspect_memory.py --searches        # search log
-```
-
-### HTTP transport and authentication
+## HTTP transport and authentication
 
 HTTP mode serves multiple client sessions from one process. For a local
 PowerShell demo, generate a shared token, copy it for the client, and start
@@ -377,7 +274,7 @@ HTTP serves authenticated `/healthz` and `/metrics` endpoints. The server
 retains Host and Origin checks. Set `MCP_ALLOWED_HOSTS` to the hostname used
 by a remote proxy, and terminate TLS at that proxy.
 
-### Deployment notes
+## Deployment notes
 
 The latest code was verified locally and in CI. Earlier development included
 a lean GCP VM deployment reached through a tunnel. Provider-specific steps from
@@ -526,6 +423,55 @@ Quick tips: a `_recv()` timeout usually means the server is waiting on a
 message you sent wrong, or it crashed (the client's `ConnectionError`
 includes the drained stderr tail). A stray `print()` in server code
 corrupts stdio framing — stdout is the protocol channel; logs go to stderr.
+
+## Verification
+
+The current version passed 73 tests locally and in the Python 3.11–3.13 CI
+matrix. A local recovery drill on November 10, 2026 exercised two clients,
+a rejected CAS, signed full and incremental backups, restore, replay, and
+rejection of tampered data, corrupt archives, and an incorrect checkpoint key.
+
+Published benchmarks include 1, 4, 8, and 16 clients in NORMAL and FULL sync
+modes. The mixed HTTP workload measured lower read latency alongside higher
+write-tail latency after moving write embeddings outside the database lock.
+See [measurements and reproduction commands](docs/SCALING.md).
+
+How the project was built, with the recorded experiments behind its design
+(including a live race between Claude Desktop and a scripted client), is in
+[How it was built](docs/JOURNEY.md).
+
+## Project layout
+
+```
+src/mcp_memory_bridge/
+  server.py            # SQLite-backed shared memory server (mcp-memory-bridge)
+  admin.py             # verify, checkpoint, back up, restore (mcp-memory-admin)
+  audit.py             # versioned hash chain and replay
+  checkpoints.py       # authenticated external checkpoints
+  recovery.py          # online full backups and event incrementals
+  storage.py           # schema and SQLite connection configuration
+  embeddings.py        # lazy embedding model and its lock
+  http_transport.py    # authentication, reload, operational endpoints
+  telemetry.py         # process counters and redacted debug records
+client/
+  raw_client.py        # hand-rolled MCP clients: stdio + HTTP, handshake, tools/*
+server/
+  test_server.py       # trivial SDK server (echo, add) — Phase 1 target
+  memory_server.py     # compatibility launcher for older configs
+tools/
+  memory_admin.py      # compatibility launcher for mcp-memory-admin
+  crash_consistency.py # repeated forced termination and recovery checks
+  bench_concurrency.py # stdio write throughput and latency
+  bench_mixed_http.py  # embedded writes and unlogged HTTP reads
+  stress_concurrent.py # multi-client write race harness
+  live_hammer.py       # timed hammer for the live Claude Desktop race
+  lock_demo.py         # deterministic lock-contention demo
+  inspect_memory.py    # pretty-print the store / history / search log
+tests/                 # integration tests: real subprocesses, real wire protocol
+deploy/                # systemd unit + one-shot VM setup script
+docs/NOTES.md          # the debugging stories: what broke and why
+docs/JOURNEY.md        # how it was built: phases and recorded experiments
+```
 
 ## License
 
