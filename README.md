@@ -385,7 +385,7 @@ election.
 
 ## Tests and benchmarks
 
-The suite includes 106 tests covering real subprocess and HTTP MCP
+The suite includes 107 tests covering real subprocess and HTTP MCP
 traffic, legacy migration, replay tampering, signed checkpoints, incremental
 recovery, compaction, replication, change notifications, namespaces, TTLs,
 credential reload, scopes, and forced process termination. The hung-server
@@ -494,7 +494,7 @@ corrupts stdio framing — stdout is the protocol channel; logs go to stderr.
 
 ## Verification
 
-The current version passed 106 tests locally and in the Python 3.11–3.13 CI
+The current version passed 107 tests locally and in the Python 3.11–3.13 CI
 matrix. A local recovery drill on November 10, 2026 exercised two clients,
 a rejected CAS, signed full and incremental backups, restore, replay, and
 rejection of tampered data, corrupt archives, and an incorrect checkpoint key.

@@ -103,3 +103,15 @@ def test_json_looking_text_arguments_are_not_reinterpreted(make_client, tmp_path
     client.call_tool("memory_set", {"key": "doc", "value": '{"meta": {"a": 1}, "tags": ["x"]}'})
     assert _keys(client.call_tool("memory_query", {"path": "$.meta", "equals": '{"a":1}'})) == ["doc"]
     assert _keys(client.call_tool("memory_query", {"path": "$.tags", "equals": '["x"]'})) == ["doc"]
+
+
+def test_explicit_null_for_optional_text_arguments_means_not_set(make_client, tmp_path):
+    # Hosts often send null for unset optional arguments; that must keep
+    # working alongside the exact-`str` annotation that stops pre-parsing.
+    client = _client(make_client, tmp_path)
+    unset = {"client_id": None, "expected_value": None, "namespace": None}
+    result = client.call_tool("memory_set", {"key": "k", "value": "v", **unset})
+    assert result.get("isError") is not True, _text(result)
+    assert "k = v" in _text(client.call_tool("memory_get", {"key": "k", "client_id": None, "namespace": None}))
+    found = client.call_tool("memory_query", {"path": "$.a", "equals": None, "namespace": None})
+    assert found.get("isError") is not True, _text(found)

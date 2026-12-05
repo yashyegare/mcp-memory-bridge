@@ -66,6 +66,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from typing import Annotated
 from urllib.parse import quote, unquote
 
 import anyio
@@ -76,6 +77,7 @@ import numpy as np  # embeddings math (Phase 4A); trivial install, no heavy deps
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.mcpserver import Context, MCPServer, ResourceSecurity
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import WrapValidator
 
 from . import __version__, audit, embeddings, http_transport, storage
 from .telemetry import METRICS, debug_event
@@ -153,14 +155,16 @@ _conn: sqlite3.Connection | None = None
 _SERVER_LOCK = threading.RLock()
 
 
-# Optional free-text tool parameters are annotated as exactly `str` (alias
-# below) with a None default. The SDK pre-parses any string argument whose
-# annotation is not exactly `str`: '{"a": 1}' becomes a dict and "null"
-# becomes None. With `str | None`, expected_value="null" silently turned a
-# compare-and-swap into an unconditional write, namespace="null" wrote to
-# the default namespace, and CAS on a JSON object value failed validation.
-# Found by tests/test_properties.py.
-OptionalText = str
+# Optional free-text tool parameters. The SDK pre-parses any string argument
+# whose annotation is not exactly `str`: '{"a": 1}' becomes a dict and
+# "null" becomes None. With `str | None`, expected_value="null" silently
+# turned a compare-and-swap into an unconditional write, namespace="null"
+# wrote to the default namespace, and CAS on a JSON object value failed
+# validation (found by tests/test_properties.py). Pydantic keeps Annotated
+# metadata apart from the type, so this alias is still exactly `str` to the
+# SDK, while the validator lets an explicit JSON null through as "not set",
+# as hosts commonly send for unset optional arguments.
+OptionalText = Annotated[str, WrapValidator(lambda value, handler: None if value is None else handler(value))]
 
 
 def _timestamp(moment: datetime) -> str:

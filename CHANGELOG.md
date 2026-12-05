@@ -27,7 +27,8 @@
 ### Fixed
 - Optional text arguments such as `expected_value="null"` or a JSON object
   string were reinterpreted by the SDK, turning a guarded write into an
-  unconditional one. See docs/NOTES.md, section 5.
+  unconditional one. See docs/NOTES.md, section 5. An explicit JSON null
+  for these arguments still means "not set".
 
 ### Changed
 - A fact with no surviving `set` event reports the baseline's ID as its
