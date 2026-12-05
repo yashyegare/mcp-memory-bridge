@@ -80,7 +80,52 @@ between your logging volume and your liveness. Same lesson as a full disk
 from logs — except the pipe buffer fills in seconds. The structural fix is
 to drain, not to hope the volume stays low.
 
-## 4. Honorable mention: the import-order env footgun
+## 4. The WAL switch that ignored `busy_timeout`
+
+**Symptom.** A CI test that starts four servers on a brand-new database and
+has them write at once failed intermittently on one Python version with
+`database is locked`, even though `busy_timeout` was 5 seconds. The failing
+test finished in under 3 seconds, so the write had not waited at all.
+
+**Diagnosis.** A first guess blamed a recent change (a new index created at
+startup), and moving that index did not help. Two measurements settled it.
+A stress harness (8 servers on fresh databases, 10 concurrent writes each)
+failed 6 of 50 rounds on `main` too, so the bug predated the change. Logging
+the traceback of every `OperationalError` showed all failures came from one
+line: `PRAGMA journal_mode=WAL` in `storage.initialize`, not from any write.
+
+A minimal script then pinned down the trigger. Converting a database to WAL
+needs an exclusive lock. If another connection holds a write reservation
+(a RESERVED lock) while the file is still in rollback-journal mode, SQLite
+fails the pragma **immediately** instead of calling the busy handler. A
+plain shared lock does not trigger it: the pragma then waits the full
+timeout as expected. On a fresh file, that reservation exists exactly when
+one server is creating the schema while another is starting up.
+
+```python
+a = sqlite3.connect(path, isolation_level=None)
+a.execute("CREATE TABLE t(x)")
+a.execute("BEGIN IMMEDIATE"); a.execute("INSERT INTO t VALUES (1)")
+b = sqlite3.connect(path, timeout=5)
+b.execute("PRAGMA journal_mode=WAL")  # raises "database is locked" in 0.000 s
+```
+
+**Fix** (`storage._enable_wal`). Retry the pragma with exponential backoff
+for up to the connection's own `busy_timeout`, then re-raise. WAL mode is
+persistent, so this only matters on the first use of a file. After the fix
+the stress harness failed 0 of 60 rounds, and `tests/test_storage.py`
+reproduces the original failure deterministically (it fails without the
+fix and passes with it).
+
+**Generalizes to.** `busy_timeout` is not a universal promise: SQLite skips
+the busy handler wherever waiting could deadlock, including some lock
+upgrades and journal-mode changes. When a "locked" error arrives faster than
+the configured timeout, the timeout was never consulted, so look for the
+statement that bypasses it rather than raising the timeout. More broadly:
+measure on the baseline before blaming the newest change, and turn a flaky
+failure into a deterministic reproduction before trusting a fix.
+
+## 5. Honorable mention: the import-order env footgun
 
 `HF_HUB_OFFLINE=1` was set at runtime to stop Hugging Face Hub's freshness
 checks from hanging tool calls on a flaky network — but the setting happened

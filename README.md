@@ -415,7 +415,8 @@ HTTP transport, and telemetry modules.
 ## Debugging
 
 The debugging stories — stale spawned servers, the cross-thread SQLite
-crash, the stderr wedge (twice), and the import-order env footgun — live in
+crash, the stderr wedge (twice), the WAL switch that ignored `busy_timeout`,
+and the import-order env footgun — live in
 [docs/NOTES.md](docs/NOTES.md), each with symptom, diagnosis, fix, and what
 it generalizes to.
 
