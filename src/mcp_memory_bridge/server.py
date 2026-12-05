@@ -62,7 +62,7 @@ import sqlite3
 import sys
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np  # embeddings math (Phase 4A); trivial install, no heavy deps
 
@@ -136,9 +136,38 @@ _conn: sqlite3.Connection | None = None
 _SERVER_LOCK = threading.RLock()
 
 
+def _timestamp(moment: datetime) -> str:
+    """UTC timestamp, sortable as text, millisecond precision."""
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def _now() -> str:
-    """UTC timestamp, sortable, millisecond precision."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    return _timestamp(datetime.now(timezone.utc))
+
+
+# Longest accepted TTL; anything longer is "keep", not "expire".
+MAX_TTL_SECONDS = 10 * 365 * 24 * 3600
+TTL_CLIENT = "system:ttl"  # attribution for purges of expired facts
+
+
+def _check_ttl(ttl_seconds: int | None) -> None:
+    if ttl_seconds is not None and not 1 <= ttl_seconds <= MAX_TTL_SECONDS:
+        raise ToolError(f"ttl_seconds must be 1..{MAX_TTL_SECONDS} (got {ttl_seconds})")
+
+
+def _purge_expired(db: sqlite3.Connection, now: str) -> None:
+    """Delete facts whose TTL has passed, each as an audited 'delete' event.
+    Call only inside a write transaction (after BEGIN IMMEDIATE). Reads hide
+    expired facts before this runs, so purging only reclaims space."""
+    for (key,) in db.execute("SELECT key FROM fact_expiry WHERE expires_at <= ? ORDER BY key", (now,)).fetchall():
+        db.execute("DELETE FROM facts WHERE key = ?", (key,))
+        db.execute("DELETE FROM fact_embeddings WHERE key = ?", (key,))
+        db.execute("DELETE FROM fact_expiry WHERE key = ?", (key,))
+        _log(TTL_CLIENT, "delete", key, "expired", now)
+
+
+# A fact is visible unless its expiry time has passed (the ? is "now").
+_LIVE = "NOT EXISTS (SELECT 1 FROM fact_expiry x WHERE x.key = f.key AND x.expires_at <= ?)"
 
 
 def _validate(key: str, value: str | None = None) -> None:
@@ -286,8 +315,9 @@ def _db_guard(fn):
 # never saw.
 _FACT_WITH_VERSION = (
     "SELECT f.value, f.source_client, f.updated_at, "
-    "COALESCE((SELECT MAX(e.id) FROM events e WHERE e.key = f.key AND e.action = 'set'), 0) "
-    "AS version FROM facts f WHERE f.key = ?"
+    "COALESCE((SELECT MAX(e.id) FROM events e WHERE e.key = f.key AND e.action = 'set'), 0) AS version, "
+    "(SELECT x.expires_at FROM fact_expiry x WHERE x.key = f.key) AS expires_at "
+    f"FROM facts f WHERE f.key = ? AND {_LIVE}"
 )
 
 
@@ -321,7 +351,7 @@ def _check_version(expected_version: int | None) -> None:
 
 
 def _current_version(db: sqlite3.Connection, key: str) -> int | None:
-    row = db.execute(_FACT_WITH_VERSION, (key,)).fetchone()
+    row = db.execute(_FACT_WITH_VERSION, (key, _now())).fetchone()
     return None if row is None else row["version"]
 
 
@@ -340,20 +370,28 @@ def _guarded_set(
     require_absent: bool = False,
     expected_version: int | None = None,
     shown: str | None = None,
+    ttl_seconds: int | None = None,
 ) -> int:
     shown = key if shown is None else shown
     _check_conditions(expected_value, require_absent, expected_version)
+    _check_ttl(ttl_seconds)
     db = _db()
 
-    timestamp = _now()
+    moment = datetime.now(timezone.utc)
+    timestamp = _timestamp(moment)
     cas_failure: str | None = None
     version: int | None = None
     with db:  # transaction: fact update + event insert (+ embedding) commit together
+        # Take the write lock BEFORE reading anything: with the lock held no
+        # other process can commit, so every check below and the write are
+        # one atomic step across processes, not just within this one. (A
+        # deferred transaction that read first could also fail to upgrade
+        # to a write lock without honoring busy_timeout.)
+        db.execute("BEGIN IMMEDIATE")
+        # Expired facts go first, so they behave as absent: create-only can
+        # recreate them and CAS against them fails.
+        _purge_expired(db, timestamp)
         if expected_version is not None:
-            # Take the write lock BEFORE reading the version: with the lock
-            # held no other process can commit, so check and write are one
-            # atomic step across processes, not just within this one.
-            db.execute("BEGIN IMMEDIATE")
             current = _current_version(db, key)
             if current != expected_version:
                 cas_failure = _version_mismatch(expected_version, current)
@@ -410,6 +448,16 @@ def _guarded_set(
             else:
                 db.execute("DELETE FROM fact_embeddings WHERE key=?", (key,))
             version = audit.append(db, timestamp, cid, "set", key, value, embedding)
+            if ttl_seconds is None:
+                db.execute("DELETE FROM fact_expiry WHERE key = ?", (key,))
+            else:
+                expires_at = _timestamp(moment + timedelta(seconds=ttl_seconds))
+                db.execute(
+                    "INSERT INTO fact_expiry (key, expires_at) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET expires_at = excluded.expires_at",
+                    (key, expires_at),
+                )
+                _log(cid, "expire", key, expires_at, timestamp)
         else:
             _log(cid, "cas_fail", key, cas_failure)
 
@@ -440,6 +488,7 @@ def memory_set(
     expected_version: int | None = None,
     json_value: bool = False,
     namespace: str | None = None,
+    ttl_seconds: int | None = None,
 ) -> str:
     """Store a fact. Default is last-write-wins (unconditional overwrite).
 
@@ -462,8 +511,10 @@ def memory_set(
 
     json_value=True rejects the write unless value is valid JSON, so the
     fact can be searched by field with memory_query. namespace selects a
-    separate memory in the same database (default: the server's). Every
-    attempt is logged -- successful writes as 'set', failed CAS/
+    separate memory in the same database (default: the server's).
+    ttl_seconds makes the fact expire: after that many seconds it is hidden
+    and later purged (logged as a delete). A write without ttl_seconds keeps
+    the fact indefinitely. Every attempt is logged -- successful writes as 'set', failed CAS/
     create-only attempts as 'cas_fail' -- so see memory_history to debug
     who tried to write what, and who lost."""
     # Prepare the vector before entering the serialized database phase.
@@ -471,12 +522,13 @@ def memory_set(
     _validate(key, value)
     ns = _namespace(ctx, namespace)
     _check_conditions(expected_value, require_absent, expected_version)
+    _check_ttl(ttl_seconds)
     if json_value:
         _check_json(value, "value")
     # Model work is serialized by its own lock and does not block DB reads.
     embedding = embeddings._embed([f"{key}: {value}"])[0].tobytes() if EMBEDDINGS_ENABLED else None
     version = _guarded_set(_physical(ns, key), value, cid, embedding, expected_value,
-                           require_absent, expected_version, shown=key)
+                           require_absent, expected_version, shown=key, ttl_seconds=ttl_seconds)
     return f"set {key!r} (from {cid}, version {version})"
 
 
@@ -495,7 +547,7 @@ def memory_get(
     cid = _client_id(ctx, client_id)
     _validate(key)
     stored = _physical(_namespace(ctx, namespace), key)
-    row = _db().execute(_FACT_WITH_VERSION, (stored,)).fetchone()
+    row = _db().execute(_FACT_WITH_VERSION, (stored, _now())).fetchone()
     if LOG_READS:
         # Reads are logged -- which makes them WRITES: they take the write
         # lock and can block behind another process's transaction (or fail
@@ -507,12 +559,13 @@ def memory_get(
         # ToolError => isError=true with this message intact (mcp 2.x drops
         # the message of arbitrary exceptions; anticipated errors survive).
         raise ToolError(f"no fact for key {key!r}")
+    expiry = f", expires: {row['expires_at']}" if row["expires_at"] else ""
     out = (f"{key} = {row['value']}  (source: {row['source_client']}, "
-           f"updated: {row['updated_at']}, version: {row['version']})")
+           f"updated: {row['updated_at']}, version: {row['version']}{expiry})")
     if include_events:
         rows = _db().execute(
             "SELECT timestamp, client_id, action, value FROM events "
-            "WHERE key = ? AND action IN ('set', 'delete', 'cas_fail') ORDER BY id",
+            "WHERE key = ? AND action IN ('set', 'expire', 'delete', 'cas_fail') ORDER BY id",
             (stored,),
         ).fetchall()
         out += "\nevents:\n" + "\n".join(
@@ -535,9 +588,10 @@ def memory_list(
     ns = _namespace(ctx, namespace)
     scope, scope_args = _in_namespace(ns)
     rows = _db().execute(
-        "SELECT key, value, source_client, updated_at FROM facts "
-        f"WHERE {scope} AND key LIKE ? ESCAPE '\\' AND key > ? ORDER BY key LIMIT ?",
-        (*scope_args, _like_prefix(_physical(ns, prefix)), _physical(ns, after) if after else "", page + 1),
+        "SELECT key, value, source_client, updated_at FROM facts f "
+        f"WHERE {scope} AND key LIKE ? ESCAPE '\\' AND key > ? AND {_LIVE} ORDER BY key LIMIT ?",
+        (*scope_args, _like_prefix(_physical(ns, prefix)), _physical(ns, after) if after else "",
+         _now(), page + 1),
     ).fetchall()
     if not rows:
         return f"(no facts matching prefix {prefix!r})"
@@ -577,12 +631,12 @@ def memory_query(
             "  SELECT key, value, source_client,"
             "    CASE WHEN json_valid(value) THEN json_type(value, ?) END AS jtype,"
             "    CASE WHEN json_valid(value) THEN json_extract(value, ?) END AS jvalue"
-            f"  FROM facts WHERE {scope} AND key LIKE ? ESCAPE '\\' AND key > ?"
+            f"  FROM facts f WHERE {scope} AND key LIKE ? ESCAPE '\\' AND key > ? AND {_LIVE}"
             ") WHERE jtype IS NOT NULL "
             "AND (? IS NULL OR (jtype = json_type(?) AND jvalue IS json_extract(?, '$'))) "
             "ORDER BY key LIMIT ?",
             (path, path, *scope_args, _like_prefix(_physical(ns, prefix)),
-             _physical(ns, after) if after else "", equals, equals, equals, page + 1),
+             _physical(ns, after) if after else "", _now(), equals, equals, equals, page + 1),
         ).fetchall()
     except sqlite3.OperationalError as exc:
         if "JSON path" in str(exc) or "json" in str(exc).lower():
@@ -621,8 +675,8 @@ def _guarded_search(query: str, query_vec, cid: str, top_k: int, ns: str = "") -
     scope, scope_args = _in_namespace(ns, "f.key")
     rows = _db().execute(
         "SELECT f.key, f.value, f.source_client, f.updated_at, e.embedding "
-        f"FROM facts f JOIN fact_embeddings e ON e.key = f.key WHERE {scope}",
-        scope_args,
+        f"FROM facts f JOIN fact_embeddings e ON e.key = f.key WHERE {scope} AND {_LIVE}",
+        (*scope_args, _now()),
     ).fetchall()
     if not rows:
         return "(no searchable facts stored yet)"
@@ -659,9 +713,9 @@ def memory_history(
     page = _page_size(limit)
     stored = _physical(_namespace(ctx, namespace), key)
     actions = (
-        "('set', 'get', 'delete', 'search', 'cas_fail')"
+        "('set', 'expire', 'get', 'delete', 'search', 'cas_fail')"
         if include_reads
-        else "('set', 'delete', 'cas_fail')"
+        else "('set', 'expire', 'delete', 'cas_fail')"
     )
     rows = _db().execute(
         f"SELECT timestamp, client_id, action, value FROM events "
@@ -694,14 +748,16 @@ def memory_delete(
     db = _db()
     cas_failure: str | None = None
     with db:
+        db.execute("BEGIN IMMEDIATE")  # write lock first: see _guarded_set
+        _purge_expired(db, _now())
         if expected_version is not None:
-            db.execute("BEGIN IMMEDIATE")  # write lock first: see _guarded_set
             current = _current_version(db, key)
             if current != expected_version:
                 cas_failure = _version_mismatch(expected_version, current)
         if cas_failure is None:
             cur = db.execute("DELETE FROM facts WHERE key = ?", (key,))
             db.execute("DELETE FROM fact_embeddings WHERE key = ?", (key,))  # keep vectors in sync
+            db.execute("DELETE FROM fact_expiry WHERE key = ?", (key,))
             _log(cid, "delete", key, None)
         else:
             _log(cid, "cas_fail", key, f"delete: {cas_failure}")

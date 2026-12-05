@@ -120,6 +120,13 @@ def _restore_full(archive: Path, staged: Path, key: bytes | None) -> None:
             checkpoints.check(db, manifest["state"])
 
 
+def _create_expiry_table(db: sqlite3.Connection) -> None:
+    # executescript() would commit the caller's transaction, so run the DDL
+    # statement by statement.
+    for statement in filter(str.strip, audit.EXPIRY_DDL.split(";")):
+        db.execute(statement)
+
+
 def _apply(archive: Path, staged: Path, key: bytes | None) -> None:
     with ZipFile(archive) as bundle:
         if sorted(bundle.namelist()) != ["events.json", "manifest.json"]:
@@ -149,11 +156,14 @@ def _apply(archive: Path, staged: Path, key: bytes | None) -> None:
             db.execute(f"INSERT INTO events ({audit.RECORD_FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", record)
             last, head = record[0], record[7]
         audit.verify(db)
-        facts, vectors = audit.replay_state(db)
+        facts, vectors, expiries = audit.replay_state(db)
         db.execute("DELETE FROM facts")
         db.execute("DELETE FROM fact_embeddings")
         db.executemany(f"INSERT INTO facts ({audit.FACT_FIELDS}) VALUES (?, ?, ?, ?)", facts.values())
         db.executemany("INSERT INTO fact_embeddings (key, embedding) VALUES (?, ?)", vectors.items())
+        _create_expiry_table(db)  # a full backup taken before TTL support lacks it
+        db.execute("DELETE FROM fact_expiry")
+        db.executemany("INSERT INTO fact_expiry (key, expires_at) VALUES (?, ?)", expiries.items())
         checkpoints.check(db, manifest["state"])
 
 

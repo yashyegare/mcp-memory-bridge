@@ -11,6 +11,16 @@ GENESIS = "0" * 64
 EVENT_FIELDS = "id, timestamp, client_id, action, key, value"
 RECORD_FIELDS = EVENT_FIELDS + ", prev_hash, event_hash, format_version, embedding"
 FACT_FIELDS = "key, value, source_client, updated_at"
+# Expiring facts (TTL). An 'expire' event, logged in the same transaction as
+# its 'set', records when the fact expires; purging an expired fact is an
+# ordinary 'delete' event. Replay therefore rebuilds this table exactly.
+EXPIRY_DDL = """
+    CREATE TABLE IF NOT EXISTS fact_expiry (
+        key        TEXT PRIMARY KEY,   -- mirrors facts.key
+        expires_at TEXT NOT NULL       -- same UTC format as event timestamps
+    );
+    CREATE INDEX IF NOT EXISTS fact_expiry_at ON fact_expiry(expires_at);
+"""
 
 
 def canonical(value) -> str:
@@ -32,11 +42,18 @@ def _digest(previous: str, event: tuple, version: int = 1, embedding: bytes | No
     return hashlib.sha256(canonical(payload).encode("ascii")).hexdigest()
 
 
+def _has_table(db: sqlite3.Connection, name: str) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
 def snapshot(db: sqlite3.Connection) -> dict:
+    expiries = (db.execute("SELECT key, expires_at FROM fact_expiry ORDER BY key").fetchall()
+                if _has_table(db, "fact_expiry") else [])
     return {
         "facts": [list(row) for row in db.execute(f"SELECT {FACT_FIELDS} FROM facts ORDER BY key")],
         "embeddings": [[key, encode_vector(vector)] for key, vector in
                        db.execute("SELECT key, embedding FROM fact_embeddings ORDER BY key")],
+        "expiries": [list(row) for row in expiries],
     }
 
 
@@ -111,16 +128,18 @@ def verify(db: sqlite3.Connection, expected_head: str | None = None,
     if expected_head is not None and previous != expected_head:
         raise ValueError(f"audit head mismatch: expected {expected_head}, found {previous}")
     if replay:
-        facts, vectors = replay_state(db)
+        facts, vectors, expiries = replay_state(db)
         actual = snapshot(db)
         if actual["facts"] != [list(facts[key]) for key in sorted(facts)]:
             raise ValueError("facts differ from audit replay")
         if actual["embeddings"] != [[key, encode_vector(vectors[key])] for key in sorted(vectors)]:
             raise ValueError("embeddings differ from audit replay")
+        if actual["expiries"] != [[key, expiries[key]] for key in sorted(expiries)]:
+            raise ValueError("fact expiries differ from audit replay")
     return count, previous
 
 
-def replay_state(db: sqlite3.Connection) -> tuple[dict, dict]:
+def replay_state(db: sqlite3.Connection) -> tuple[dict, dict, dict]:
     """Reconstruct state after the sealed baseline, preserving exact timestamps."""
     baseline = db.execute("SELECT id, value FROM events WHERE action='baseline' AND format_version=2 ORDER BY id").fetchall()
     if len(baseline) != 1:
@@ -135,9 +154,16 @@ def replay_state(db: sqlite3.Connection) -> tuple[dict, dict]:
     if any(not isinstance(row, list) or len(row) != 2 or
            any(not isinstance(value, str) for value in row) for row in state["embeddings"]):
         raise ValueError("invalid vector in audit baseline")
+    raw_expiries = state.get("expiries", [])  # absent in baselines sealed before TTL support
+    if not isinstance(raw_expiries, list) or any(
+            not isinstance(row, list) or len(row) != 2 or
+            any(not isinstance(value, str) for value in row) for row in raw_expiries):
+        raise ValueError("invalid expiry in audit baseline")
     facts = {row[0]: tuple(row) for row in state["facts"]}
     vectors = {key: decode_vector(vector) for key, vector in state["embeddings"]}
-    if len(facts) != len(state["facts"]) or len(vectors) != len(state["embeddings"]):
+    expiries = {key: when for key, when in raw_expiries}
+    if (len(facts) != len(state["facts"]) or len(vectors) != len(state["embeddings"])
+            or len(expiries) != len(raw_expiries)):
         raise ValueError("duplicate keys in audit baseline")
     for row in db.execute(f"SELECT {RECORD_FIELDS} FROM events WHERE id>=? ORDER BY id", (start,)):
         event_id, timestamp, client, action, key, value, _, _, version, vector = row
@@ -148,16 +174,22 @@ def replay_state(db: sqlite3.Connection) -> tuple[dict, dict]:
                 raise ValueError(f"invalid set at event {event_id}")
             facts[key] = (key, value, client, timestamp)
             vectors.pop(key, None)
+            expiries.pop(key, None)  # a write without a TTL clears any expiry
             if vector is not None:
                 vectors[key] = vector
+        elif action == "expire":
+            if not isinstance(key, str) or not isinstance(value, str) or key not in facts:
+                raise ValueError(f"invalid expire at event {event_id}")
+            expiries[key] = value
         elif action == "delete":
             if not isinstance(key, str):
                 raise ValueError(f"invalid delete at event {event_id}")
             facts.pop(key, None)
             vectors.pop(key, None)
+            expiries.pop(key, None)
         elif action not in ("baseline", "get", "search", "cas_fail", "demo-lock-hold"):
             raise ValueError(f"unknown audit action at event {event_id}")
-    return facts, vectors
+    return facts, vectors, expiries
 
 
 def identity(db: sqlite3.Connection) -> str:
