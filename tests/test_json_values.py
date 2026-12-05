@@ -75,3 +75,31 @@ def test_query_pages_and_validates_input(make_client, tmp_path):
 
 if __name__ == "__main__":
     sys.exit("run with pytest")
+
+
+def test_json_looking_text_arguments_are_not_reinterpreted(make_client, tmp_path):
+    # Regression: the SDK pre-parses string arguments typed `str | None`, so
+    # '{"n": 2}' arrived as a dict and "null" as None. Found by the
+    # randomized model test.
+    client = _client(make_client, tmp_path)
+    client.call_tool("memory_set", {"key": "obj", "value": '{"n": 2}'})
+    cas = client.call_tool("memory_set", {"key": "obj", "value": "[1]", "expected_value": '{"n": 2}'})
+    assert cas.get("isError") is not True, _text(cas)
+    array_cas = client.call_tool("memory_set", {"key": "obj", "value": "z", "expected_value": "[1]"})
+    assert array_cas.get("isError") is not True, _text(array_cas)
+
+    # expected_value="null" is a real expectation, not "no condition".
+    client.call_tool("memory_set", {"key": "k", "value": "actual"})
+    guarded = client.call_tool("memory_set", {"key": "k", "value": "clobber", "expected_value": "null"})
+    assert guarded.get("isError") is True and "CAS failed" in _text(guarded)
+    assert "k = actual" in _text(client.call_tool("memory_get", {"key": "k"}))
+
+    # A namespace named "null" is its own namespace.
+    client.call_tool("memory_set", {"key": "k", "value": "in-null", "namespace": "null"})
+    assert "k = actual" in _text(client.call_tool("memory_get", {"key": "k"}))
+    assert "k = in-null" in _text(client.call_tool("memory_get", {"key": "k", "namespace": "null"}))
+
+    # equals can match objects and arrays.
+    client.call_tool("memory_set", {"key": "doc", "value": '{"meta": {"a": 1}, "tags": ["x"]}'})
+    assert _keys(client.call_tool("memory_query", {"path": "$.meta", "equals": '{"a":1}'})) == ["doc"]
+    assert _keys(client.call_tool("memory_query", {"path": "$.tags", "equals": '["x"]'})) == ["doc"]

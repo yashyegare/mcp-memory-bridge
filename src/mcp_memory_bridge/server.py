@@ -153,6 +153,16 @@ _conn: sqlite3.Connection | None = None
 _SERVER_LOCK = threading.RLock()
 
 
+# Optional free-text tool parameters are annotated as exactly `str` (alias
+# below) with a None default. The SDK pre-parses any string argument whose
+# annotation is not exactly `str`: '{"a": 1}' becomes a dict and "null"
+# becomes None. With `str | None`, expected_value="null" silently turned a
+# compare-and-swap into an unconditional write, namespace="null" wrote to
+# the default namespace, and CAS on a JSON object value failed validation.
+# Found by tests/test_properties.py.
+OptionalText = str
+
+
 def _timestamp(moment: datetime) -> str:
     """UTC timestamp, sortable as text, millisecond precision."""
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
@@ -501,12 +511,12 @@ def memory_set(
     key: str,
     value: str,
     ctx: Context,
-    client_id: str | None = None,
-    expected_value: str | None = None,
+    client_id: OptionalText = None,
+    expected_value: OptionalText = None,
     require_absent: bool = False,
     expected_version: int | None = None,
     json_value: bool = False,
-    namespace: str | None = None,
+    namespace: OptionalText = None,
     ttl_seconds: int | None = None,
 ) -> str:
     """Store a fact. Default is last-write-wins (unconditional overwrite).
@@ -556,8 +566,8 @@ def memory_set(
 @_tool_guard
 @_db_guard
 def memory_get(
-    key: str, ctx: Context, include_events: bool = False, client_id: str | None = None,
-    namespace: str | None = None,
+    key: str, ctx: Context, include_events: bool = False, client_id: OptionalText = None,
+    namespace: OptionalText = None,
 ) -> str:
     """Fetch a fact by exact key, with its version (pass that to memory_set
     or memory_delete as expected_version for a safe read-modify-write).
@@ -599,7 +609,7 @@ def memory_get(
 @_db_guard
 def memory_list(
     ctx: Context, prefix: str = "", limit: int | None = None, after: str = "",
-    namespace: str | None = None,
+    namespace: OptionalText = None,
 ) -> str:
     """List facts whose key starts with `prefix` (all facts if empty), in key
     order, at most `limit` per call (default 100). When more remain, the
@@ -625,11 +635,11 @@ def memory_list(
 def memory_query(
     ctx: Context,
     path: str,
-    equals: str | None = None,
+    equals: OptionalText = None,
     prefix: str = "",
     limit: int | None = None,
     after: str = "",
-    namespace: str | None = None,
+    namespace: OptionalText = None,
 ) -> str:
     """Find JSON facts by field. path is a SQLite JSON path such as
     '$.status' or '$.tags[0]'. With equals (a JSON literal: '"open"', '3',
@@ -670,7 +680,7 @@ def memory_query(
 
 @mcp.tool()
 @_tool_guard
-def memory_search(query: str, ctx: Context, top_k: int = 3, namespace: str | None = None) -> str:
+def memory_search(query: str, ctx: Context, top_k: int = 3, namespace: OptionalText = None) -> str:
     """Find facts by MEANING, not key: embeds the query and returns the
     top_k most similar facts by cosine similarity. Works with different
     words than were stored (e.g. query 'appearance preference' finds
@@ -787,7 +797,7 @@ def _guarded_search(query: str, query_vec, cid: str, top_k: int, ns: str = "") -
 @_db_guard
 def memory_history(
     key: str, ctx: Context, include_reads: bool = False, limit: int | None = None,
-    namespace: str | None = None,
+    namespace: OptionalText = None,
 ) -> str:
     """Full audit trail for one key: every set/delete/cas_fail event in
     order, with attribution -- who wrote what (and who tried and lost a
@@ -819,8 +829,8 @@ def memory_history(
 @_tool_guard
 @_db_guard
 def memory_delete(
-    key: str, ctx: Context, client_id: str | None = None, expected_version: int | None = None,
-    namespace: str | None = None,
+    key: str, ctx: Context, client_id: OptionalText = None, expected_version: int | None = None,
+    namespace: OptionalText = None,
 ) -> str:
     """Delete a fact by key. No-op if the key doesn't exist (still logged).
     With expected_version, deletes only if the fact still has that version
