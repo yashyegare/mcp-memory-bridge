@@ -56,6 +56,7 @@ Run it (usually via your MCP host, not directly):
 """
 
 import argparse
+import asyncio
 import functools
 import json
 import os
@@ -65,12 +66,15 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote, unquote
 
+import anyio
+import mcp_types
 import numpy as np  # embeddings math (Phase 4A); trivial install, no heavy deps
 
 # mcp 2.x note: FastMCP was renamed to MCPServer (mcp 1.x import fails).
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
-from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver import Context, MCPServer, ResourceSecurity
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__, audit, embeddings, http_transport, storage
@@ -783,6 +787,143 @@ def memory_delete(
     if cur.rowcount == 0:
         return f"nothing to delete for {shown!r} (logged from {cid})"
     return f"deleted {shown!r} (from {cid})"
+
+
+# ---------------------------------------------------------------------- #
+# Facts as resources, with change notifications                          #
+# ---------------------------------------------------------------------- #
+# Each fact is the resource memory://fact/<stored key, percent-encoded>,
+# where a namespaced key is stored as "<namespace>::<key>". A client that
+# subscribes gets notifications/resources/updated when the fact changes,
+# is deleted, or expires, whichever server process made the change: a
+# watcher task polls the subscribed keys every MCP_WATCH_INTERVAL seconds.
+# It compares value, source, update time, and expiry rather than the
+# version, so a compaction (which renumbers versions) is not a change.
+# Notifications need a server-to-client channel, which stdio has; the HTTP
+# transport runs in JSON-response mode without one, so it refuses
+# subscriptions instead of accepting ones it could never notify.
+
+RESOURCE_PREFIX = "memory://fact/"
+WATCH_INTERVAL = float(os.environ.get("MCP_WATCH_INTERVAL", "0.5"))
+_subscribers: dict[str, dict[int, object]] = {}   # uri -> {id(connection): session}
+_fingerprints: dict[str, tuple | None] = {}       # uri -> last seen state
+_watch_task: asyncio.Task | None = None
+
+
+def fact_uri(stored_key: str) -> str:
+    return RESOURCE_PREFIX + quote(stored_key, safe="")
+
+
+def _split_stored(stored: str) -> tuple[str, str]:
+    namespace, sep, key = stored.partition(NAMESPACE_SEP)
+    return (namespace, key) if sep else ("", stored)
+
+
+def _check_resource_access(stored: str, request) -> tuple[str, str]:
+    """Validate a stored key from a URI and apply namespace confinement."""
+    namespace, key = _split_stored(stored)
+    _validate(key)
+    if namespace and not NAMESPACE_RE.fullmatch(namespace):
+        raise ToolError("invalid namespace in resource URI")
+    if TRANSPORT == "http" and AUTH_CLIENTS_FILE:
+        user = request.scope.get("user") if request is not None else None
+        if not isinstance(user, AuthenticatedUser):
+            raise ToolError("authenticated client identity unavailable")
+        bound = next((s.removeprefix("namespace:") for s in user.scopes if s.startswith("namespace:")), None)
+        if bound is not None and namespace != bound:
+            raise ToolError(f"this credential is limited to namespace {bound!r}")
+    return namespace, key
+
+
+def _fingerprint(stored: str) -> tuple | None:
+    with _SERVER_LOCK:
+        row = _db().execute(_FACT_WITH_VERSION, (stored, _now())).fetchone()
+    return None if row is None else (row["value"], row["source_client"], row["updated_at"], row["expires_at"])
+
+
+@mcp.resource(
+    "memory://fact/{key}",
+    name="fact",
+    description="One fact as JSON. key is the stored key, percent-encoded "
+                "('<namespace>::<key>' for a namespaced fact). Subscribe for change notifications.",
+    mime_type="application/json",
+    security=ResourceSecurity(exempt_params={"key"}),  # keys are not filesystem paths
+)
+def fact_resource(key: str, ctx: Context) -> str:
+    namespace, logical = _check_resource_access(key, ctx.request_context.request)
+    with _SERVER_LOCK:
+        row = _db().execute(_FACT_WITH_VERSION, (key, _now())).fetchone()
+    if row is None:
+        raise ValueError(f"no fact for key {logical!r}" + (f" in namespace {namespace!r}" if namespace else ""))
+    return json.dumps({
+        "key": logical, "namespace": namespace, "value": row["value"], "source": row["source_client"],
+        "updated_at": row["updated_at"], "version": row["version"], "expires_at": row["expires_at"],
+    })
+
+
+async def _watch() -> None:
+    while _subscribers:
+        await anyio.sleep(WATCH_INTERVAL)
+        for uri in list(_subscribers):
+            stored = unquote(uri.removeprefix(RESOURCE_PREFIX))
+            try:
+                current = await anyio.to_thread.run_sync(_fingerprint, stored)
+            except sqlite3.Error:
+                continue  # transient (e.g. locked); try again next tick
+            if current == _fingerprints.get(uri):
+                continue
+            _fingerprints[uri] = current
+            for session_id, session in list(_subscribers.get(uri, {}).items()):
+                try:
+                    await session.send_resource_updated(uri)
+                except Exception:  # session closed: forget it
+                    _subscribers.get(uri, {}).pop(session_id, None)
+            if not _subscribers.get(uri):
+                _subscribers.pop(uri, None)
+                _fingerprints.pop(uri, None)
+
+
+def _uri_key(uri: str) -> str:
+    if not uri.startswith(RESOURCE_PREFIX):
+        raise ToolError(f"only {RESOURCE_PREFIX}<key> resources can be subscribed to")
+    return unquote(uri.removeprefix(RESOURCE_PREFIX))
+
+
+def _connection_id(ctx) -> int:
+    """The SDK builds a new ServerSession for every request, wrapping the
+    long-lived client connection; subscriptions belong to the connection.
+    (The kept session sends notifications on that connection's standalone
+    channel, not on the finished request's.)"""
+    return id(getattr(ctx.session, "_connection", ctx.session))
+
+
+async def _on_subscribe(ctx, params: mcp_types.SubscribeRequestParams) -> mcp_types.EmptyResult:
+    global _watch_task
+    if TRANSPORT == "http":
+        raise ToolError("resource subscriptions need the stdio transport; HTTP runs without a push channel")
+    uri = str(params.uri)
+    stored = _uri_key(uri)
+    _check_resource_access(stored, ctx.request)
+    if uri not in _subscribers:
+        _fingerprints[uri] = await anyio.to_thread.run_sync(_fingerprint, stored)
+    _subscribers.setdefault(uri, {})[_connection_id(ctx)] = ctx.session
+    if _watch_task is None or _watch_task.done():
+        _watch_task = asyncio.get_running_loop().create_task(_watch())
+    return mcp_types.EmptyResult()
+
+
+async def _on_unsubscribe(ctx, params: mcp_types.UnsubscribeRequestParams) -> mcp_types.EmptyResult:
+    uri = str(params.uri)
+    sessions = _subscribers.get(uri, {})
+    sessions.pop(_connection_id(ctx), None)
+    if not sessions:
+        _subscribers.pop(uri, None)
+        _fingerprints.pop(uri, None)
+    return mcp_types.EmptyResult()
+
+
+mcp._lowlevel_server.add_request_handler("resources/subscribe", mcp_types.SubscribeRequestParams, _on_subscribe)
+mcp._lowlevel_server.add_request_handler("resources/unsubscribe", mcp_types.UnsubscribeRequestParams, _on_unsubscribe)
 
 
 # Demo-only tool for the Phase 3 lock experiment: holds the SQLite write
