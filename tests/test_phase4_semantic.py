@@ -129,3 +129,28 @@ def test_semantic_search_stays_inside_its_namespace(make_client, tmp_path):
     assert alice.splitlines()[0].startswith("pref/theme = dark mode")
     assert len(alice.splitlines()) == 1  # nothing from other namespaces
     assert "no searchable facts" in _text(client.call_tool("memory_search", {"query": "theme"}))
+
+
+@pytest.mark.skipif(not ST_AVAILABLE, reason="sentence-transformers not installed")
+def test_search_index_sees_changes_from_this_and_other_processes(make_client, tmp_path):
+    import time
+
+    env = {"MCP_EMBEDDINGS": "1"}
+    searcher = _memory_client(make_client, tmp_path, env)
+    other = _memory_client(make_client, tmp_path, env)
+
+    def keys(query):
+        return [line.split(" = ")[0] for line in
+                _text(searcher.call_tool("memory_search", {"query": query, "top_k": 10})).splitlines()
+                if " = " in line]
+
+    searcher.call_tool("memory_set", {"key": "pet/dog", "value": "a golden retriever named Max"})
+    assert keys("dog") == ["pet/dog"]  # builds the index
+    other.call_tool("memory_set", {"key": "pet/cat", "value": "a tabby cat named Luna"})
+    assert "pet/cat" in keys("cat")  # another process's commit invalidates it
+    searcher.call_tool("memory_delete", {"key": "pet/dog"})
+    assert "pet/dog" not in keys("dog")  # this process's own change too
+    other.call_tool("memory_set", {"key": "pet/cat", "value": "a cat", "ttl_seconds": 1})
+    assert "pet/cat" in keys("cat")
+    time.sleep(1.2)
+    assert "pet/cat" not in keys("cat")  # expiry applies with no write at all

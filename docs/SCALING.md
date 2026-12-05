@@ -84,21 +84,51 @@ python tools/bench_mixed_http.py --clients 4 --operations 100
 
 Write embeddings compute outside the server database lock, under a separate
 model lock. Fact, vector, and event writes still commit in one transaction.
-Search currently holds the database lock while scoring. Independent reader
+Search holds the database lock while it refreshes the index and scores. Independent reader
 connections are a further option if measurements justify the added concurrency.
 SQLite still allows one writer per database. Logged reads compete for that
 writer slot, so evaluate `MCP_LOG_READS=off` if read auditing is optional.
 Version 2 set events retain their vectors for incremental recovery, so
 audit storage grows with both the write count and vector dimensions.
 
-Semantic search currently loads vectors and scores every candidate in
-Python. Measure a SQLite vector extension such as sqlite-vec for in-database
-search and use current exact cosine results as the comparison baseline.
-If scans still miss the latency target, evaluate an approximate
-nearest-neighbor index such as HNSW against that baseline. Measure recall
-at k, update and delete behavior, index memory, and rebuild time. If the
-index is external, publish changes through a transactional outbox and define
-how long search results may lag writes.
+### Semantic search: cached vector index (December 6, 2026)
+
+Search used to read every fact and vector from SQLite on each query and
+score them one at a time in a Python loop. It now keeps all vectors in one
+float32 matrix per server process (`_VectorIndex` in `server.py`) and scores
+a query with a single matrix-vector product, ranking with `argpartition`.
+The matrix is rebuilt only when the store changes: `PRAGMA data_version`
+reports commits by other connections (other server processes, the admin
+tool, a replication follower) and a local counter covers this process's own
+changes. Namespace and expiry are applied per query, so an expiry that
+passes without any write still hides the fact immediately. Results stay
+exact: the benchmark asserts the same top results as the old scan.
+
+`tools/bench_search.py` times the search core alone with random normalized
+384-dimension vectors (median of 30 queries; cold = rebuild + query):
+
+| Facts | Old scan | Cold index | Warm index | Warm speed-up |
+|---:|---:|---:|---:|---:|
+| 1,000 | 2.30 ms | 2.03 ms | 0.042 ms | 55x |
+| 5,000 | 20.25 ms | 12.82 ms | 0.425 ms | 48x |
+| 20,000 | 78.18 ms | 74.86 ms | 1.431 ms | 55x |
+| 50,000 | 226.64 ms | 179.58 ms | 4.485 ms | 51x |
+
+Measured in a 2-vCPU Linux container with Python 3.13 and NumPy 2.5.3; CI
+pins NumPy 2.2.6. Absolute numbers depend on the machine; the ratio is the
+point. The first search after any change pays the cold cost, about one old
+scan, so write-heavy workloads gain less. Memory is roughly
+`facts x 384 x 4` bytes per process (about 77 MB at 50,000 facts).
+
+Reproduce with `python tools/bench_search.py --sizes 1000 5000 20000 50000`.
+
+Warm search is still exact and linear in the number of facts. Next steps,
+measured against these exact results: a SQLite vector extension such as
+sqlite-vec (in-database search, no per-process copy), then an approximate
+nearest-neighbor index such as HNSW if linear scoring misses the latency
+target. Measure recall at k, update and delete behavior, index memory, and
+rebuild time. If the index is external, publish changes through a
+transactional outbox and define how long search results may lag writes.
 
 ## Multiple nodes
 

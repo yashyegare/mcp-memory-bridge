@@ -479,6 +479,7 @@ def _guarded_set(
         else:
             _log(cid, "cas_fail", key, cas_failure)
 
+    _note_local_change()  # even a failed CAS may have purged expired facts
     if cas_failure is not None:
         raise ToolError(f"CAS failed for {shown!r}: {cas_failure}")
     return version
@@ -689,30 +690,94 @@ def memory_search(query: str, ctx: Context, top_k: int = 3, namespace: str | Non
     return _guarded_search(query, query_vec, cid, top_k, ns)
 
 
+class _VectorIndex:
+    """All searchable facts as one float32 matrix, rebuilt only when the
+    store changes. Searching is then one matrix-vector product instead of
+    reading every BLOB from SQLite and scoring rows in a Python loop.
+
+    Staleness is detected with two counters: PRAGMA data_version changes
+    whenever ANOTHER connection (another server process, the admin tool, a
+    replication follower) commits, and _local_changes counts this process's
+    own fact changes, which data_version does not report. Namespace and
+    expiry are filtered per query with vectorized masks, so an expiry that
+    passes without any write still takes effect immediately."""
+
+    def __init__(self) -> None:
+        self.stamp: tuple | None = None
+        self.keys: list[str] = []
+        self.values: list[str] = []
+        self.sources: list[str] = []
+        self.namespace_codes: dict[str, int] = {}
+        self.namespace_of = np.zeros(0, dtype=np.int32)    # row -> namespace code
+        self.expiring: list[tuple[int, str]] = []           # (row, expires_at), usually few
+        self.matrix = np.zeros((0, 0), dtype="float32")
+
+    def refresh(self, db: sqlite3.Connection) -> None:
+        stamp = (db.execute("PRAGMA data_version").fetchone()[0], _local_changes)
+        if stamp == self.stamp:
+            return
+        rows = db.execute(
+            "SELECT f.key, f.value, f.source_client, x.expires_at, e.embedding "
+            "FROM facts f JOIN fact_embeddings e ON e.key = f.key "
+            "LEFT JOIN fact_expiry x ON x.key = f.key ORDER BY f.key"
+        ).fetchall()
+        self.keys = [r["key"] for r in rows]
+        self.values = [r["value"] for r in rows]
+        self.sources = [r["source_client"] for r in rows]
+        self.namespace_codes = {}
+        self.namespace_of = np.array(
+            [self.namespace_codes.setdefault(_split_stored(k)[0], len(self.namespace_codes)) for k in self.keys],
+            dtype=np.int32)
+        self.expiring = [(i, r["expires_at"]) for i, r in enumerate(rows) if r["expires_at"]]
+        self.matrix = (np.frombuffer(b"".join(r["embedding"] for r in rows), dtype="float32")
+                       .reshape(len(rows), -1) if rows else np.zeros((0, 0), dtype="float32"))
+        self.stamp = stamp
+
+    def search(self, query_vec, namespace: str, now: str, top_k: int) -> list[tuple[float, int]]:
+        if not self.keys:
+            return []
+        code = self.namespace_codes.get(namespace)
+        if code is None:
+            return []
+        visible = self.namespace_of == code
+        for row, expires_at in self.expiring:
+            if expires_at <= now:
+                visible[row] = False
+        candidates = np.flatnonzero(visible)
+        if candidates.size == 0:
+            return []
+        # Score every row in place (no copy of the matrix), then rank only the
+        # visible ones. Vectors are normalized, so the dot product is cosine.
+        scores = (self.matrix @ np.asarray(query_vec, dtype="float32"))[candidates]
+        k = min(max(1, top_k), candidates.size)
+        best = np.argpartition(-scores, k - 1)[:k] if k < candidates.size else np.arange(candidates.size)
+        best = best[np.lexsort((candidates[best], -scores[best]))]  # by score, then key order
+        return [(float(scores[i]), int(candidates[i])) for i in best]
+
+
+_local_changes = 0  # bumped after this process commits a fact change
+_vector_index = _VectorIndex()
+
+
+def _note_local_change() -> None:
+    global _local_changes
+    _local_changes += 1
+
+
 @_db_guard
 def _guarded_search(query: str, query_vec, cid: str, top_k: int, ns: str = "") -> str:
-    scope, scope_args = _in_namespace(ns, "f.key")
-    rows = _db().execute(
-        "SELECT f.key, f.value, f.source_client, f.updated_at, e.embedding "
-        f"FROM facts f JOIN fact_embeddings e ON e.key = f.key WHERE {scope} AND {_LIVE}",
-        (*scope_args, _now()),
-    ).fetchall()
-    if not rows:
+    _vector_index.refresh(_db())
+    top = _vector_index.search(query_vec, ns, _now(), top_k)
+    if not top:
         return "(no searchable facts stored yet)"
-    scored = []
-    for row in rows:
-        vec = np.frombuffer(row["embedding"], dtype="float32")
-        score = float(np.dot(query_vec, vec))  # both normalized: dot == cosine
-        scored.append((score, row))
-    scored.sort(key=lambda pair: pair[0], reverse=True)
-    top = scored[: max(1, top_k)]
-    best_key, best_score = top[0][1]["key"], top[0][0]
+    index = _vector_index
+    best_score, best = top[0]
     if not READ_ONLY:
         with _db():
-            _log(cid, "search", best_key, f"query={query!r} score={best_score:.3f}")
+            _log(cid, "search", index.keys[best], f"query={query!r} score={best_score:.3f}")
     lines = [
-        f"{_logical(ns, row['key'])} = {row['value']}  (cosine {score:.3f}, source: {row['source_client']})"
-        for score, row in top
+        f"{_logical(ns, index.keys[i])} = {index.values[i]}  (cosine {score:.3f}, source: {index.sources[i]})"
+        for score, i in top
     ]
     return "\n".join(lines)
 
@@ -782,6 +847,7 @@ def memory_delete(
             _log(cid, "delete", key, None)
         else:
             _log(cid, "cas_fail", key, f"delete: {cas_failure}")
+    _note_local_change()
     if cas_failure is not None:
         raise ToolError(f"CAS failed for {shown!r}: {cas_failure}")
     if cur.rowcount == 0:
