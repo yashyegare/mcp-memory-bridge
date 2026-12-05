@@ -6,6 +6,7 @@ import secrets
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -51,8 +52,12 @@ def main() -> int:
     retention.add_argument("directory", type=Path)
     retention.add_argument("--keep-full", type=int, default=3)
     retention.add_argument("--key-file", type=Path)
+    compact = commands.add_parser(
+        "compact", help="replace the event history with one verified baseline of the current state")
+    compact.add_argument("database", type=Path)
     token = commands.add_parser("token", help="generate a bearer token and its hashed configuration entry")
     token.add_argument("--scope", choices=["read", "read-write"], default="read-write")
+    token.add_argument("--namespace", help="confine the credential to one namespace")
     args = parser.parse_args()
     try:
         key = checkpoints.key_bytes(args.key_file) if getattr(args, "key_file", None) else None
@@ -64,9 +69,22 @@ def main() -> int:
             import hashlib
             secret = secrets.token_urlsafe(32)
             scopes = ["read"] if args.scope == "read" else ["read", "write"]
-            print(json.dumps({"token": secret, "credential": {
-                "token_sha256": hashlib.sha256(secret.encode("ascii")).hexdigest(), "scopes": scopes,
-            }}, indent=2))
+            credential = {"token_sha256": hashlib.sha256(secret.encode("ascii")).hexdigest(), "scopes": scopes}
+            if args.namespace is not None:
+                from .http_transport import NAMESPACE_RE
+                if not NAMESPACE_RE.fullmatch(args.namespace):
+                    raise ValueError("namespace must be 1-64 letters, digits, '.', '_' or '-'")
+                credential["namespace"] = args.namespace
+            print(json.dumps({"token": secret, "credential": credential}, indent=2))
+            return 0
+        if args.command == "compact":
+            with closing(sqlite3.connect(args.database, timeout=30)) as db, db:
+                db.execute("BEGIN IMMEDIATE")  # live servers wait; nothing commits in between
+                removed, baseline = audit.compact(db, datetime.now(timezone.utc).isoformat())
+                count, head = audit.verify(db, replay=True)
+            print(f"compact OK | removed={removed} | baseline_id={baseline} | events={count} | head={head}")
+            print("Take a new full backup now: incrementals can only continue from a backup or "
+                  "checkpoint taken at the compacted head.", file=sys.stderr)
             return 0
         if args.command == "retention":
             print(json.dumps(recovery.retention_plan(args.directory, args.keep_full, key), indent=2))

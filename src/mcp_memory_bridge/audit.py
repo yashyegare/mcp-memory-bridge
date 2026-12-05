@@ -105,9 +105,34 @@ def append(db: sqlite3.Connection, timestamp: str, client_id: str, action: str,
     return event_id
 
 
+def _is_digest(value) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def compaction_anchor(payload: str | None) -> dict | None:
+    """The pre-compaction head a compaction baseline continues from, if any."""
+    try:
+        state = json.loads(payload) if payload else None
+    except ValueError:
+        return None
+    anchor = state.get("compacted_from") if isinstance(state, dict) else None
+    if anchor is None:
+        return None
+    if (not isinstance(anchor, dict) or set(anchor) != {"count", "head", "last_id"}
+            or not _is_digest(anchor["head"])
+            or any(type(anchor[k]) is not int or anchor[k] < 1 for k in ("count", "last_id"))):
+        raise ValueError("invalid compaction anchor")
+    return anchor
+
+
 def verify(db: sqlite3.Connection, expected_head: str | None = None,
            replay: bool = False) -> tuple[int, str]:
-    """Caller must hold a read snapshot. Verify hashes and optionally all live state."""
+    """Caller must hold a read snapshot. Verify hashes and optionally all live state.
+
+    A compacted log starts with a baseline whose compacted_from names the
+    head it replaced; the chain is checked from that head instead of from
+    GENESIS. Proving that head belongs to an earlier chain needs evidence
+    from before compaction, such as a checkpoint or backup taken then."""
     columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
     if not {"prev_hash", "event_hash"} <= columns:
         raise ValueError("audit chain missing; open the database with the upgraded server first")
@@ -118,6 +143,10 @@ def verify(db: sqlite3.Connection, expected_head: str | None = None,
     for row in db.execute(f"SELECT {fields} FROM events ORDER BY id"):
         event = tuple(row[:6])
         version, vector = (row[8], row[9]) if versioned else (1, None)
+        if count == 0 and versioned and version == 2 and event[3] == "baseline":
+            anchor = compaction_anchor(event[5])
+            if anchor is not None:
+                previous = anchor["head"]
         if version not in (1, 2):
             raise ValueError(f"unknown audit version at event {event[0]}")
         digest = _digest(previous, event, version, vector)
@@ -193,7 +222,30 @@ def replay_state(db: sqlite3.Connection) -> tuple[dict, dict, dict]:
 
 
 def identity(db: sqlite3.Connection) -> str:
-    row = db.execute("SELECT event_hash FROM events WHERE action='baseline' AND format_version=2").fetchone()
+    """The store's permanent identity: the hash of its first sealed baseline.
+    Compaction replaces that baseline, so a compaction baseline carries the
+    identity forward in its "store" field."""
+    row = db.execute("SELECT event_hash, value FROM events WHERE action='baseline' AND format_version=2").fetchone()
     if row is None:
         raise ValueError("database has no sealed baseline")
+    state = json.loads(row[1])
+    if isinstance(state, dict) and "store" in state:
+        if not _is_digest(state["store"]):
+            raise ValueError("invalid store identity in baseline")
+        return state["store"]
     return row[0]
+
+
+def compact(db: sqlite3.Connection, timestamp: str, client_id: str = "admin") -> tuple[int, int]:
+    """Replace the whole event history with one baseline holding the current
+    state. The caller holds BEGIN IMMEDIATE and commits. The new baseline
+    chains from the old head and records it in compacted_from, so the
+    compacted log can still be tied to checkpoints and backups taken at that
+    head. Returns (events removed, new baseline id)."""
+    count, head = verify(db, replay=True)
+    last_id = db.execute("SELECT MAX(id) FROM events").fetchone()[0]
+    payload = canonical({"compacted_from": {"count": count, "head": head, "last_id": last_id},
+                         "store": identity(db), **snapshot(db)})
+    baseline_id = append(db, timestamp, client_id, "baseline", None, payload)
+    removed = db.execute("DELETE FROM events WHERE id < ?", (baseline_id,)).rowcount
+    return removed, baseline_id

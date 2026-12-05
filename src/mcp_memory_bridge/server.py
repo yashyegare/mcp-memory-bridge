@@ -36,8 +36,10 @@ migration. memory_get reports it; memory_set(expected_version=...) and
 memory_delete(expected_version=...) commit only if it is unchanged. The
 check and the write run inside one BEGIN IMMEDIATE transaction, i.e.
 while holding SQLite's write lock, so no other process can commit
-between them. Facts carried over from a pre-audit database with no 'set'
-event report version 0; their next write gives them a real one.
+between them. A fact with no surviving 'set' event (carried into the
+baseline from a pre-audit database, or compacted) reports the baseline's
+id. Every compaction appends a newer baseline, so versions never repeat
+for a key; a constant such as 0 could, and a stale CAS would then pass.
 
 Writes are attributed: every fact row carries source_client, and every
 mutation appends to `events`. `busy_timeout` is set high (5s) so
@@ -315,7 +317,8 @@ def _db_guard(fn):
 # never saw.
 _FACT_WITH_VERSION = (
     "SELECT f.value, f.source_client, f.updated_at, "
-    "COALESCE((SELECT MAX(e.id) FROM events e WHERE e.key = f.key AND e.action = 'set'), 0) AS version, "
+    "COALESCE((SELECT MAX(e.id) FROM events e WHERE e.key = f.key AND e.action = 'set'), "
+    "         (SELECT MAX(b.id) FROM events b WHERE b.key IS NULL AND b.action = 'baseline'), 0) AS version, "
     "(SELECT x.expires_at FROM fact_expiry x WHERE x.key = f.key) AS expires_at "
     f"FROM facts f WHERE f.key = ? AND {_LIVE}"
 )
