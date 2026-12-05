@@ -73,8 +73,9 @@ def migrate(db: sqlite3.Connection) -> None:
 
 
 def append(db: sqlite3.Connection, timestamp: str, client_id: str, action: str,
-           key: str | None, value: str | None, embedding: bytes | None = None) -> None:
-    """The caller owns commit and rollback of fact, vector, and event together."""
+           key: str | None, value: str | None, embedding: bytes | None = None) -> int:
+    """The caller owns commit and rollback of fact, vector, and event together.
+    Returns the new event's id."""
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
     tail = db.execute("SELECT event_hash FROM events ORDER BY id DESC LIMIT 1").fetchone()
@@ -84,6 +85,7 @@ def append(db: sqlite3.Connection, timestamp: str, client_id: str, action: str,
     event = (event_id, timestamp, client_id, action, key, value)
     db.execute(f"INSERT INTO events ({RECORD_FIELDS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                (*event, previous, _digest(previous, event, 2, embedding), 2, embedding))
+    return event_id
 
 
 def verify(db: sqlite3.Connection, expected_head: str | None = None,

@@ -36,3 +36,8 @@ def initialize(conn: sqlite3.Connection, synchronous: str = "NORMAL") -> None:
             """
     )
     audit.migrate(conn)
+    # Fact versions are looked up as the latest 'set' event per key, and
+    # history reads filter by key too; this index serves both. Creating it
+    # changes no rows, so the audit chain and checkpoints are unaffected.
+    conn.execute("CREATE INDEX IF NOT EXISTS events_key_action_id ON events(key, action, id)")
+    conn.commit()

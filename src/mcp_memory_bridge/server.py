@@ -26,6 +26,19 @@ overwrite is always detectable and attributable after the fact (see
   (action='cas_fail', see memory_history) so "who tried to overwrite
   this and lost" is as debuggable as an accepted write.
 
+## Versions: CAS that also catches A -> B -> A
+
+Value CAS cannot tell "still A" from "changed to B and back to A". Each
+fact therefore has a version: the id of the latest 'set' event for its
+key. Event ids come from the hash-chained log, are never reused, and are
+kept by backup, restore, and replay, so versions need no extra column or
+migration. memory_get reports it; memory_set(expected_version=...) and
+memory_delete(expected_version=...) commit only if it is unchanged. The
+check and the write run inside one BEGIN IMMEDIATE transaction, i.e.
+while holding SQLite's write lock, so no other process can commit
+between them. Facts carried over from a pre-audit database with no 'set'
+event report version 0; their next write gives them a real one.
+
 Writes are attributed: every fact row carries source_client, and every
 mutation appends to `events`. `busy_timeout` is set high (5s) so
 near-simultaneous writers from different clients queue rather than
@@ -216,6 +229,32 @@ def _db_guard(fn):
     return wrapper
 
 
+# Value and version read by ONE statement, so they come from the same
+# snapshot: two separate reads could pair a value with a newer write's
+# version, and a CAS on that version would overwrite a change the caller
+# never saw.
+_FACT_WITH_VERSION = (
+    "SELECT f.value, f.source_client, f.updated_at, "
+    "COALESCE((SELECT MAX(e.id) FROM events e WHERE e.key = f.key AND e.action = 'set'), 0) "
+    "AS version FROM facts f WHERE f.key = ?"
+)
+
+
+def _check_version(expected_version: int | None) -> None:
+    if expected_version is not None and expected_version < 0:
+        raise ToolError(f"expected_version must be >= 0 (got {expected_version})")
+
+
+def _current_version(db: sqlite3.Connection, key: str) -> int | None:
+    row = db.execute(_FACT_WITH_VERSION, (key,)).fetchone()
+    return None if row is None else row["version"]
+
+
+def _version_mismatch(expected: int, current: int | None) -> str:
+    actual = "key does not exist" if current is None else f"current version is {current}"
+    return f"expected version {expected}, {actual}"
+
+
 @_db_guard
 def _guarded_set(
     key: str,
@@ -224,16 +263,30 @@ def _guarded_set(
     embedding: bytes | None,
     expected_value: str | None = None,
     require_absent: bool = False,
+    expected_version: int | None = None,
 ) -> str:
-    if require_absent and expected_value is not None:
-        raise ToolError("require_absent and expected_value are mutually exclusive")
+    _check_conditions(expected_value, require_absent, expected_version)
     _validate(key, value)
     db = _db()
 
     timestamp = _now()
     cas_failure: str | None = None
+    version: int | None = None
     with db:  # transaction: fact update + event insert (+ embedding) commit together
-        if require_absent:
+        if expected_version is not None:
+            # Take the write lock BEFORE reading the version: with the lock
+            # held no other process can commit, so check and write are one
+            # atomic step across processes, not just within this one.
+            db.execute("BEGIN IMMEDIATE")
+            current = _current_version(db, key)
+            if current != expected_version:
+                cas_failure = _version_mismatch(expected_version, current)
+            else:
+                db.execute(
+                    "UPDATE facts SET value=?, source_client=?, updated_at=? WHERE key=?",
+                    (value, cid, timestamp, key),
+                )
+        elif require_absent:
             # Atomic create-only: the PK conflict IS the failure signal.
             # A "check it doesn't exist, then INSERT" would race under
             # concurrent writers -- this can't, since it's one statement.
@@ -280,13 +333,23 @@ def _guarded_set(
                 )
             else:
                 db.execute("DELETE FROM fact_embeddings WHERE key=?", (key,))
-            _log(cid, "set", key, value, timestamp, embedding)
+            version = audit.append(db, timestamp, cid, "set", key, value, embedding)
         else:
             _log(cid, "cas_fail", key, cas_failure)
 
     if cas_failure is not None:
         raise ToolError(f"CAS failed for {key!r}: {cas_failure}")
-    return f"set {key!r} (from {cid})"
+    return f"set {key!r} (from {cid}, version {version})"
+
+
+def _check_conditions(expected_value: str | None, require_absent: bool,
+                      expected_version: int | None) -> None:
+    given = [name for name, on in (("expected_value", expected_value is not None),
+                                   ("require_absent", require_absent),
+                                   ("expected_version", expected_version is not None)) if on]
+    if len(given) > 1:
+        raise ToolError(f"{' and '.join(given)} are mutually exclusive")
+    _check_version(expected_version)
 
 
 @mcp.tool()
@@ -298,6 +361,7 @@ def memory_set(
     client_id: str | None = None,
     expected_value: str | None = None,
     require_absent: bool = False,
+    expected_version: int | None = None,
 ) -> str:
     """Store a fact. Default is last-write-wins (unconditional overwrite).
 
@@ -308,19 +372,24 @@ def memory_set(
     silently clobbering someone else's write.
 
     Pass require_absent=True instead to only succeed if the key does not
-    exist yet (create-only). Mutually exclusive with expected_value.
+    exist yet (create-only).
 
-    Every attempt is logged -- successful writes as 'set', failed CAS/
+    Pass expected_version (the version memory_get reported) for the
+    strictest check: the write only commits if nobody has written the key
+    since you read it, even if they wrote the same value back. Use this
+    for read-modify-write. The reply gives the new version.
+
+    expected_value, require_absent and expected_version are mutually
+    exclusive. Every attempt is logged -- successful writes as 'set', failed CAS/
     create-only attempts as 'cas_fail' -- so see memory_history to debug
     who tried to write what, and who lost."""
     # Prepare the vector before entering the serialized database phase.
     cid = _client_id(ctx, client_id, write=True)
     _validate(key, value)
-    if require_absent and expected_value is not None:
-        raise ToolError("require_absent and expected_value are mutually exclusive")
+    _check_conditions(expected_value, require_absent, expected_version)
     # Model work is serialized by its own lock and does not block DB reads.
     embedding = embeddings._embed([f"{key}: {value}"])[0].tobytes() if EMBEDDINGS_ENABLED else None
-    return _guarded_set(key, value, cid, embedding, expected_value, require_absent)
+    return _guarded_set(key, value, cid, embedding, expected_value, require_absent, expected_version)
 
 
 @mcp.tool()
@@ -329,12 +398,14 @@ def memory_set(
 def memory_get(
     key: str, ctx: Context, include_events: bool = False, client_id: str | None = None
 ) -> str:
-    """Fetch a fact by exact key. With include_events=True, appends the
-    key's full write history from the events log. client_id attributes the
-    logged read (ignored when the HTTP server assigns identities)."""
+    """Fetch a fact by exact key, with its version (pass that to memory_set
+    or memory_delete as expected_version for a safe read-modify-write).
+    With include_events=True, appends the key's full write history from the
+    events log. client_id attributes the logged read (ignored when the HTTP
+    server assigns identities)."""
     cid = _client_id(ctx, client_id)
     _validate(key)
-    row = _db().execute("SELECT value, source_client, updated_at FROM facts WHERE key = ?", (key,)).fetchone()
+    row = _db().execute(_FACT_WITH_VERSION, (key,)).fetchone()
     if LOG_READS:
         # Reads are logged -- which makes them WRITES: they take the write
         # lock and can block behind another process's transaction (or fail
@@ -346,7 +417,8 @@ def memory_get(
         # ToolError => isError=true with this message intact (mcp 2.x drops
         # the message of arbitrary exceptions; anticipated errors survive).
         raise ToolError(f"no fact for key {key!r}")
-    out = f"{key} = {row['value']}  (source: {row['source_client']}, updated: {row['updated_at']})"
+    out = (f"{key} = {row['value']}  (source: {row['source_client']}, "
+           f"updated: {row['updated_at']}, version: {row['version']})")
     if include_events:
         rows = _db().execute(
             "SELECT timestamp, client_id, action, value FROM events "
@@ -467,15 +539,32 @@ def memory_history(
 @mcp.tool()
 @_tool_guard
 @_db_guard
-def memory_delete(key: str, ctx: Context, client_id: str | None = None) -> str:
-    """Delete a fact by key. No-op if the key doesn't exist (still logged)."""
+def memory_delete(
+    key: str, ctx: Context, client_id: str | None = None, expected_version: int | None = None
+) -> str:
+    """Delete a fact by key. No-op if the key doesn't exist (still logged).
+    With expected_version, deletes only if the fact still has that version
+    (as memory_get reported); otherwise the attempt is logged as cas_fail
+    and rejected."""
     cid = _client_id(ctx, client_id, write=True)
     _validate(key)
+    _check_version(expected_version)
     db = _db()
+    cas_failure: str | None = None
     with db:
-        cur = db.execute("DELETE FROM facts WHERE key = ?", (key,))
-        db.execute("DELETE FROM fact_embeddings WHERE key = ?", (key,))  # keep vectors in sync
-        _log(cid, "delete", key, None)
+        if expected_version is not None:
+            db.execute("BEGIN IMMEDIATE")  # write lock first: see _guarded_set
+            current = _current_version(db, key)
+            if current != expected_version:
+                cas_failure = _version_mismatch(expected_version, current)
+        if cas_failure is None:
+            cur = db.execute("DELETE FROM facts WHERE key = ?", (key,))
+            db.execute("DELETE FROM fact_embeddings WHERE key = ?", (key,))  # keep vectors in sync
+            _log(cid, "delete", key, None)
+        else:
+            _log(cid, "cas_fail", key, f"delete: {cas_failure}")
+    if cas_failure is not None:
+        raise ToolError(f"CAS failed for {key!r}: {cas_failure}")
     if cur.rowcount == 0:
         return f"nothing to delete for {key!r} (logged from {cid})"
     return f"deleted {key!r} (from {cid})"
